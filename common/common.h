@@ -644,6 +644,15 @@ struct common_params {
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 
+    // KV cache offload (experimental): chunked cross-session prefix reuse via a remote storage node
+    std::string kvo_offload_url;         // storage node base url, empty = disabled
+    int32_t     kvo_chunk_size = 256;    // chunk size in tokens
+    bool        kvo_async_store = true;  // background upload of exported chunks
+    bool        kvo_prefetch    = true;  // overlap chunk fetch with chunk import on restore
+    int32_t     kvo_fetch_workers = 1;   // parallel fetch connections (1 = serial pipeline)
+    bool        kvo_xdtype = false;      // P6-B: dtype-agnostic pool, transcode on fetch
+    std::string kvo_arch_policy = "auto"; // v2: auto | chunked | opaque | off
+
     // llama-connect params
     bool        server_connect      = false;
     std::string server_connect_code = "";

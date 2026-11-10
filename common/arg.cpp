@@ -3638,6 +3638,67 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_REUSE"));
     add_opt(common_arg(
+        {"--kv-offload"}, "URL",
+        "KV cache offload storage node base URL, e.g. http://127.0.0.1:17801 (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.kvo_offload_url = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_OFFLOAD"));
+    add_opt(common_arg(
+        {"--kv-chunk-size"}, "N",
+        string_format("KV cache offload chunk size in tokens (default: %d)", params.kvo_chunk_size),
+        [](common_params & params, int value) {
+            params.kvo_chunk_size = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_CHUNK_SIZE"));
+    add_opt(common_arg(
+        {"--kv-offload-sync-store"},
+        "upload exported KV chunks synchronously (blocks the server loop; for A/B benchmarking, default: async)",
+        [](common_params & params) {
+            params.kvo_async_store = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_OFFLOAD_SYNC_STORE"));
+    add_opt(common_arg(
+        {"--kv-offload-no-prefetch"},
+        "disable overlapping chunk fetch with chunk import during restore (for A/B benchmarking, default: prefetch on)",
+        [](common_params & params) {
+            params.kvo_prefetch = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_OFFLOAD_NO_PREFETCH"));
+    add_opt(common_arg(
+        {"--kv-fetch-workers"}, "N",
+        string_format("parallel fetch connections during restore (default: %d; 1 = serial depth-2 pipeline)",
+                      params.kvo_fetch_workers),
+        [](common_params & params, int value) {
+            params.kvo_fetch_workers = std::max(1, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_FETCH_WORKERS"));
+    add_opt(common_arg(
+        {"--kv-offload-xdtype"},
+        "cross-dtype pool (P6-B): drop the KV cache dtype from the chunk fingerprint and let the\n"
+        "storage node transcode chunks to this context's dtype/rotation on fetch. Requires a node\n"
+        "that implements /v1/chunks/{key}?ctk=&ctv=&nrotk=&nrotv= (kvoffload/server.py >= P6-B)",
+        [](common_params & params) {
+            params.kvo_xdtype = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_OFFLOAD_XDTYPE"));
+    add_opt(common_arg(
+        {"--kv-arch-policy"}, "{auto,chunked,opaque,off}",
+        "how to cache a model whose layer mix is not plain paged attention (default: auto)\n"
+        "  auto    - chunked for paged attention, opaque when recurrent (Mamba/GDN/KDA) layers exist\n"
+        "  chunked - force per-chunk objects; refused on a recurrent model, whose state cannot be\n"
+        "            split into chunks (the cache would hit, restore a state from the wrong position\n"
+        "            and still recompute the whole prompt)\n"
+        "  opaque  - force one whole-prefix object per finished prompt\n"
+        "  off     - never cache",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "chunked" && value != "opaque" && value != "off") {
+                throw std::invalid_argument("invalid --kv-arch-policy: " + value);
+            }
+            params.kvo_arch_policy = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_ARCH_POLICY"));
+    add_opt(common_arg(
         {"--metrics"},
         string_format("enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled"),
         [](common_params & params) {

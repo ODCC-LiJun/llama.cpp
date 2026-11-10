@@ -1,0 +1,917 @@
+#include "kvoffload.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cpp-httplib/httplib.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+// ------------------------------------------------------------------ sha256
+
+namespace {
+
+struct sha256_ctx {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  data[64];
+    uint32_t datalen;
+};
+
+constexpr uint32_t K256[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+};
+
+inline uint32_t rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+void sha256_transform(sha256_ctx & ctx, const uint8_t * p) {
+    uint32_t m[64];
+    for (int i = 0; i < 16; i++) {
+        m[i] = (uint32_t(p[i*4]) << 24) | (uint32_t(p[i*4+1]) << 16) |
+               (uint32_t(p[i*4+2]) << 8) | uint32_t(p[i*4+3]);
+    }
+    for (int i = 16; i < 64; i++) {
+        const uint32_t s0 = rotr(m[i-15], 7) ^ rotr(m[i-15], 18) ^ (m[i-15] >> 3);
+        const uint32_t s1 = rotr(m[i-2], 17) ^ rotr(m[i-2], 19) ^ (m[i-2] >> 10);
+        m[i] = m[i-16] + s0 + m[i-7] + s1;
+    }
+
+    uint32_t a = ctx.state[0], b = ctx.state[1], c = ctx.state[2], d = ctx.state[3];
+    uint32_t e = ctx.state[4], f = ctx.state[5], g = ctx.state[6], h = ctx.state[7];
+
+    for (int i = 0; i < 64; i++) {
+        const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        const uint32_t ch = (e & f) ^ (~e & g);
+        const uint32_t t1 = h + S1 + ch + K256[i] + m[i];
+        const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+
+    ctx.state[0] += a; ctx.state[1] += b; ctx.state[2] += c; ctx.state[3] += d;
+    ctx.state[4] += e; ctx.state[5] += f; ctx.state[6] += g; ctx.state[7] += h;
+}
+
+void sha256_init(sha256_ctx & ctx) {
+    ctx.state[0] = 0x6a09e667; ctx.state[1] = 0xbb67ae85;
+    ctx.state[2] = 0x3c6ef372; ctx.state[3] = 0xa54ff53a;
+    ctx.state[4] = 0x510e527f; ctx.state[5] = 0x9b05688c;
+    ctx.state[6] = 0x1f83d9ab; ctx.state[7] = 0x5be0cd19;
+    ctx.bitlen   = 0;
+    ctx.datalen  = 0;
+}
+
+void sha256_update(sha256_ctx & ctx, const void * vdata, size_t len) {
+    const uint8_t * data = (const uint8_t *) vdata;
+    ctx.bitlen += (uint64_t) len * 8;
+    for (size_t i = 0; i < len; i++) {
+        ctx.data[ctx.datalen++] = data[i];
+        if (ctx.datalen == 64) {
+            sha256_transform(ctx, ctx.data);
+            ctx.datalen = 0;
+        }
+    }
+}
+
+void sha256_final(sha256_ctx & ctx, uint8_t out[32]) {
+    // Padding must be fully explicit. The previous version left ctx.data[i+1 .. 63]
+    // untouched in the "no room for the length" branch, so those six bytes came from
+    // whatever the stack happened to hold. The digest was then a function of stack
+    // garbage: stable within one build/call pattern, different across compilers.
+    // That silently split the fingerprint (a 57-byte input, always in this branch)
+    // between MSVC and gcc, so two hosts agreed on every field and still derived
+    // different chunk keys.
+    uint32_t i = ctx.datalen;
+    ctx.data[i++] = 0x80;
+    if (i > 56) {
+        while (i < 64) {
+            ctx.data[i++] = 0x00;
+        }
+        sha256_transform(ctx, ctx.data);
+        i = 0;
+    }
+    while (i < 56) {
+        ctx.data[i++] = 0x00;
+    }
+
+    const uint64_t bits = ctx.bitlen;
+    for (int j = 0; j < 8; j++) {
+        ctx.data[63 - j] = (uint8_t) (bits >> (8 * j));
+    }
+    sha256_transform(ctx, ctx.data);
+
+    for (int j = 0; j < 8; j++) {
+        out[j*4]     = (uint8_t) (ctx.state[j] >> 24);
+        out[j*4 + 1] = (uint8_t) (ctx.state[j] >> 16);
+        out[j*4 + 2] = (uint8_t) (ctx.state[j] >> 8);
+        out[j*4 + 3] = (uint8_t)  ctx.state[j];
+    }
+}
+
+std::string sha256_hex(const void * data, size_t len) {
+    sha256_ctx ctx;
+    sha256_init(ctx);
+    sha256_update(ctx, data, len);
+    uint8_t out[32];
+    sha256_final(ctx, out);
+    char hex[65];
+    for (int i = 0; i < 32; i++) {
+        snprintf(hex + i*2, 3, "%02x", out[i]);
+    }
+    return std::string(hex, 64);
+}
+
+// Known-answer test. A wrong digest here is not a wrong checksum, it is a different
+// keyspace: every chunk key and the model fingerprint come out of this function, so
+// the symptom is "the pool never hits" thousands of lines later, on one host only.
+// The lengths straddle the 56-byte padding boundary because that branch is the one
+// that was broken, and 57 is exactly the fingerprint length in cross-dtype mode.
+static bool sha256_selftest() {
+    struct vec { std::string in; const char * want; };
+    const std::vector<vec> vecs = {
+        { "",                     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+        { "abc",                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
+        { std::string(55, 'a'),   "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318" },
+        { std::string(57, 'a'),   "f13b2d724659eb3bf47f2dd6af1accc87b81f09f59f2b75e5c0bed6589dfe8c6" },
+        { std::string(64, 'a'),   "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb" },
+        { std::string(119, 'a'),  "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb" },
+    };
+    for (const auto & v : vecs) {
+        const std::string got = sha256_hex(v.in.data(), v.in.size());
+        if (got != v.want) {
+            fprintf(stderr,
+                    "kv offload: sha256 self-test FAILED at len %zu: got %s want %s\n",
+                    v.in.size(), got.c_str(), v.want);
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string to_hex(const uint8_t * data, size_t len) {
+    std::string s;
+    s.reserve(len * 2);
+    char buf[3];
+    for (size_t i = 0; i < len; i++) {
+        snprintf(buf, 3, "%02x", data[i]);
+        s += buf;
+    }
+    return s;
+}
+
+// ------------------------------------------------------------------ client
+
+std::mutex g_cli_mutex;
+
+httplib::Client & client() {
+    // guarded by g_cli_mutex; single connection reused across calls
+    static httplib::Client * cli = nullptr;
+    if (cli == nullptr) {
+        cli = new httplib::Client(kvo::g_cfg.host, kvo::g_cfg.port);
+        cli->set_connection_timeout(5, 0);
+        cli->set_read_timeout(300, 0);
+        cli->set_write_timeout(300, 0);
+        cli->set_keep_alive(true);
+        // cpp-httplib caps response bodies at CPPHTTPLIB_PAYLOAD_MAX_LENGTH (100 MB) by
+        // default and fails the request with "Exceeded maximum payload size". A chunk is
+        // NOT bounded by 100 MB: a 27B hybrid model writes ~173 MB per 256-token chunk
+        // because the recurrent state travels with it. With the default cap such a pool
+        // uploads fine and can never be read back. 0 means "no limit".
+        cli->set_payload_max_length(0);
+    }
+    return *cli;
+}
+
+// ------------------------------------------------------------------ counters
+
+kvo::counters g_counters;
+std::mutex g_counters_mutex;
+void store_worker_start();
+
+// -------------------------------------------------- async store (P4, M4/M6)
+//
+// The server main loop serializes chunk blobs (seq_cp + state get_data, a
+// device-to-host copy that has to happen on the main thread anyway) and hands
+// them to this queue; a background worker does the network PUT so request
+// turnaround and the next task are never blocked by storage bandwidth.
+
+constexpr size_t ASYNC_QUEUE_MAX = 32; // chunks; ~600 MiB worst case at 18.9 MiB/chunk
+
+struct async_item {
+    std::string          key;
+    std::vector<uint8_t> blob;
+    kvo::chunk_meta      meta;
+};
+
+struct async_queue {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<async_item> q;
+    bool stop = false;
+    bool started = false;
+};
+
+async_queue g_aq;
+std::thread g_store_worker;
+
+void store_worker_main() {
+    for (;;) {
+        async_item item;
+        {
+            std::unique_lock<std::mutex> lock(g_aq.m);
+            g_aq.cv.wait(lock, [] { return g_aq.stop || !g_aq.q.empty(); });
+            if (g_aq.q.empty()) {
+                return; // stop requested and queue drained
+            }
+            item = std::move(g_aq.q.front());
+            g_aq.q.pop_front();
+        }
+
+        const int64_t t0 = ggml_time_us();
+        const bool ok = kvo::store_chunk(item.key, item.blob, item.meta);
+        const int64_t dt = ggml_time_us() - t0;
+
+        {
+            std::lock_guard<std::mutex> lock(g_counters_mutex);
+            if (ok) {
+                g_counters.store_ok++;
+                g_counters.store_ms += (uint64_t) (dt / 1000);
+            } else {
+                g_counters.store_failed++;
+            }
+        }
+        fprintf(stderr, "kv offload: async store chunk %s (%zu bytes, %s) %s in %.1f ms\n",
+                item.key.substr(0, 12).c_str(), item.blob.size(),
+                kvo::g_cfg.group.c_str(),
+                ok ? "ok" : "FAILED", dt / 1000.0);
+    }
+}
+
+void store_worker_start() {
+    std::lock_guard<std::mutex> lock(g_aq.m);
+    if (!g_aq.started) {
+        g_store_worker = std::thread(store_worker_main);
+        g_aq.started = true;
+    }
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ public
+
+namespace kvo {
+
+config g_cfg;
+
+bool init(const std::string & url, int chunk_size, int reserved_seq,
+          const llama_model * model, const std::string & model_path,
+          const std::string & cache_type_k, const std::string & cache_type_v,
+          bool xdtype, uint32_t n_rot_k, uint32_t n_rot_v,
+          bool has_recurrent, const std::string & policy) {
+    if (url.empty()) {
+        return false;
+    }
+
+    // Architecture policy (v2). Three classes of model, three answers:
+    //
+    //   paged attention (dense / SWA / compressed-sparse) -> chunked, as before.
+    //   recurrent hybrid (Mamba, GDN, KDA: qwen35, Qwen3-Next, Kimi-Linear) ->
+    //       the recurrent state is ONE cell pinned to the end of the sequence, so
+    //       per-chunk export stamps an end-of-sequence state onto every chunk. The
+    //       restore then "succeeds" (cells land, seq_pos_max jumps ahead of the
+    //       prefix) and the server still recomputes everything. Only the
+    //       whole-prefix (opaque) path is correct for these models.
+    //   policy off -> never cache.
+    //
+    // "chunked" on a recurrent model is refused instead of silently degraded:
+    // a hit rate that reports 6/6 while prefill_n stays at the full prompt is a
+    // false signal, and it is indistinguishable from a broken storage node.
+    mode m = mode::off;
+    if (policy == "off") {
+        fprintf(stderr, "%s: KV offload disabled by --kv-arch-policy off\n", __func__);
+        fflush(stderr);
+        return false;
+    }
+    if (has_recurrent) {
+        if (policy == "chunked") {
+            fprintf(stderr, "%s: KV offload disabled: this model has recurrent "
+                    "(linear-attention) layers and --kv-arch-policy chunked cannot "
+                    "represent them -- use auto/opaque, or the cache will hit, "
+                    "restore a state from the wrong position and recompute anyway\n",
+                    __func__);
+            fflush(stderr);
+            return false;
+        }
+        m = mode::opaque;
+    } else {
+        m = mode::chunked;
+    }
+
+    g_cfg.url         = url;
+    g_cfg.m           = m;
+    g_cfg.chunk_size  = chunk_size > 0 ? chunk_size : 256;
+    g_cfg.reserved_seq = reserved_seq;
+    // Recurrent state is fp32 and already high-entropy; zstd on it costs CPU and
+    // saves nothing (measured: 8.7% on f16 KV, less on recurrent rows). Keep the
+    // opaque group uncompressed and let the chunked group use the node default.
+    g_cfg.compress    = (m != mode::opaque);
+    g_cfg.group       = (m == mode::opaque) ? "recr" : "attn";
+
+    // parse http://host:port
+    const std::string prefix = "http://";
+    std::string rest = url;
+    if (rest.rfind(prefix, 0) == 0) {
+        rest = rest.substr(prefix.size());
+    } else if (rest.rfind("https://", 0) == 0) {
+        fprintf(stderr, "%s: https is not supported for kv offload, disabling\n", __func__);
+        return false;
+    }
+    const auto colon = rest.rfind(':');
+    if (colon == std::string::npos) {
+        g_cfg.host = rest;
+        g_cfg.port = 80;
+    } else {
+        g_cfg.host = rest.substr(0, colon);
+        g_cfg.port = atoi(rest.substr(colon + 1).c_str());
+    }
+    if (g_cfg.host.empty() || g_cfg.port <= 0) {
+        fprintf(stderr, "%s: invalid kv offload url '%s', disabling\n", __func__, url.c_str());
+        return false;
+    }
+
+    // model fingerprint: canonical string of architecture-relevant fields
+    if (!sha256_selftest()) {
+        // Refuse to run rather than derive keys from a hash we cannot trust: a bad
+        // digest here is indistinguishable from a healthy server that never hits.
+        fprintf(stderr, "kv offload: disabling, sha256 implementation is broken\n");
+        return false;
+    }
+
+    char buf[256];
+    std::string arch = "unknown";
+    if (llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf)) > 0) {
+        arch = buf;
+    }
+
+    uint64_t file_size = 0;
+    try {
+        file_size = (uint64_t) std::filesystem::file_size(model_path);
+    } catch (...) {}
+
+    const std::string fp_src = arch + "|" +
+        std::to_string(llama_model_n_layer(model)) + "|" +
+        std::to_string(llama_model_n_head_kv(model)) + "|" +
+        std::to_string(llama_model_n_embd(model)) + "|" +
+        std::to_string(llama_vocab_n_tokens(llama_model_get_vocab(model))) + "|" +
+        std::to_string(llama_model_rope_freq_scale_train(model)) + "|" +
+        std::to_string(file_size) + "|" +
+        (xdtype ? std::string("kvof2-xdtype") : cache_type_k + "|" + cache_type_v) +
+        // Opaque objects hold a different state layout (recurrent cells + full KV)
+        // than chunked ones; a separate keyspace keeps the two pools from ever
+        // being mistaken for each other. Chunked keeps the v1 string verbatim so
+        // every existing store stays valid.
+        (m == mode::opaque ? "|opaque" : "");
+
+    sha256_ctx ctx;
+    sha256_init(ctx);
+    sha256_update(ctx, fp_src.data(), fp_src.size());
+    g_cfg.fp.resize(32);
+    sha256_final(ctx, g_cfg.fp.data());
+
+    // The fingerprint decides every chunk key, so when two processes disagree about
+    // keys the only useful artefact is the pre-hash string. Print input and output on
+    // the SAME unbuffered line: stdout is block-buffered under redirection, so pairing
+    // a separate stderr line with a later stdout line is unreliable.
+    fprintf(stderr, "kv offload: fp_src = %s -> fp = %s\n",
+            fp_src.c_str(), to_hex(g_cfg.fp.data(), 8).c_str());
+
+    g_cfg.enabled = true;
+    g_cfg.arch         = arch;
+    g_cfg.xdtype       = xdtype;
+    g_cfg.cache_type_k = cache_type_k;
+    g_cfg.cache_type_v = cache_type_v;
+    g_cfg.n_rot_k      = n_rot_k;
+    g_cfg.n_rot_v      = n_rot_v;
+
+    fprintf(stdout, "%s: kv offload enabled, mode = %s, group = %s, url = %s, chunk = %d tokens, "
+            "reserved_seq = %d, cache_type = %s/%s, n_rot = %u/%u, compress = %s, fp = %s%s\n",
+            __func__,
+            m == mode::opaque ? "opaque (recurrent layers: whole-prefix objects)"
+                              : "chunked (paged attention: per-chunk objects)",
+            g_cfg.group.c_str(), url.c_str(), g_cfg.chunk_size, g_cfg.reserved_seq,
+            cache_type_k.c_str(), cache_type_v.c_str(), n_rot_k, n_rot_v,
+            g_cfg.compress ? "on" : "off (high-entropy state)",
+            to_hex(g_cfg.fp.data(), 8).c_str(),
+            xdtype ? " (cross-dtype pool: fp excludes cache_type)" : "");
+    // stdout is block-buffered when the server log is redirected to a file; without
+    // this flush the fingerprint never reaches the log, which is exactly the value
+    // you need to compare when two processes disagree about chunk keys.
+    fflush(stdout);
+    return true;
+}
+
+void shutdown() {
+    g_cfg.enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(g_aq.m);
+        g_aq.stop = true;
+    }
+    g_aq.cv.notify_all();
+    if (g_store_worker.joinable()) {
+        g_store_worker.join();
+    }
+}
+
+std::vector<std::string> prefix_keys(const std::vector<llama_token> & tokens,
+                                     int chunk_size) {
+    std::vector<std::string> keys;
+    const size_t n_chunks = tokens.size() / (size_t) chunk_size;
+    keys.reserve(n_chunks);
+
+    sha256_ctx ctx;
+    uint8_t out[32];
+    uint8_t prev[32] = {0};
+    bool    has_prev = false;
+
+    for (size_t c = 0; c < n_chunks; c++) {
+        sha256_init(ctx);
+        sha256_update(ctx, g_cfg.fp.data(), g_cfg.fp.size());
+        if (has_prev) {
+            sha256_update(ctx, prev, 32);
+        }
+        sha256_update(ctx, tokens.data() + c * chunk_size,
+                      sizeof(llama_token) * chunk_size);
+        sha256_final(ctx, out);
+        keys.push_back(to_hex(out, 32));
+        memcpy(prev, out, 32);
+        has_prev = true;
+    }
+
+    return keys;
+}
+
+// ------------------------------------------------------------------ opaque keys
+//
+// The opaque pool chains per TOKEN, not per chunk: a stored object must be
+// addressable at exactly the length it was exported at, and prompts end wherever
+// they end. Chunked keys are unaffected (separate keyspace, see init()).
+static void chain_step(uint8_t prev[32], bool & has_prev, const llama_token * tok, uint8_t out[32]) {
+    sha256_ctx ctx;
+    sha256_init(ctx);
+    sha256_update(ctx, g_cfg.fp.data(), g_cfg.fp.size());
+    if (has_prev) {
+        sha256_update(ctx, prev, 32);
+    }
+    sha256_update(ctx, tok, sizeof(llama_token));
+    sha256_final(ctx, out);
+    memcpy(prev, out, 32);
+    has_prev = true;
+}
+
+std::string whole_key(const std::vector<llama_token> & tokens) {
+    uint8_t prev[32] = {0};
+    uint8_t out[32]  = {0};
+    bool    has_prev = false;
+    for (const auto & t : tokens) {
+        chain_step(prev, has_prev, &t, out);
+    }
+    return has_prev ? to_hex(out, 32) : std::string();
+}
+
+std::vector<probe> probe_keys(const std::vector<llama_token> & tokens, int chunk_size) {
+    GGML_UNUSED(chunk_size);
+    std::vector<probe> ps;
+    if (tokens.empty()) {
+        return ps;
+    }
+    ps.reserve(tokens.size());
+
+    uint8_t prev[32] = {0};
+    uint8_t out[32]  = {0};
+    bool    has_prev = false;
+
+    // Every prefix length, not just the chunk grid: an opaque object is exported at
+    // whatever length the sequence happened to end at (prompt + generated tokens),
+    // and the next request shares that exact prefix. Probing only at C, 2C, ... would
+    // miss every export whose end is not chunk-aligned, which is almost all of them.
+    // Cost is one hash per token (already required to chain) and 64 bytes per probe
+    // in the lookup body -- ~0.5 MB for an 8k prompt, on the same keep-alive socket.
+    for (size_t i = 0; i < tokens.size(); i++) {
+        chain_step(prev, has_prev, &tokens[i], out);
+        ps.push_back({(int) i + 1, to_hex(out, 32)});
+    }
+    return ps;
+}
+
+bool lookup_longest(const std::vector<std::string> & keys, int & longest) {
+    longest = 0;
+    if (!g_cfg.enabled || keys.empty()) {
+        return false;
+    }
+
+    nlohmann::json req;
+    req["hashes"] = keys;
+
+    std::lock_guard<std::mutex> lock(g_cli_mutex);
+    auto res = client().Post("/v1/lookup", req.dump(), "application/json");
+    if (!res || res->status != 200) {
+        return false;
+    }
+
+    try {
+        auto j = nlohmann::json::parse(res->body);
+        longest = j.value("longest", 0);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+// Opaque mode asks a different question: "which of these prefix lengths do you
+// have?", not "how long is the unbroken run from zero". Storage holds one object
+// per finished prompt, so the useful answer is the longest one present, and the
+// gap below it is expected rather than a sign of a broken pool.
+bool lookup_any(const std::vector<probe> & probes, int & best_tokens) {
+    best_tokens = 0;
+    if (!g_cfg.enabled || probes.empty()) {
+        return false;
+    }
+
+    nlohmann::json req;
+    req["mode"] = "any";
+    auto & arr = req["hashes"] = nlohmann::json::array();
+    for (const auto & p : probes) {
+        arr.push_back(p.key);
+    }
+
+    std::lock_guard<std::mutex> lock(g_cli_mutex);
+    auto res = client().Post("/v1/lookup", req.dump(), "application/json");
+    if (!res || res->status != 200) {
+        return false;
+    }
+
+    try {
+        auto j = nlohmann::json::parse(res->body);
+        if (j.contains("hits")) {
+            for (const auto & h : j["hits"]) {
+                const int idx = h.get<int>();
+                if (idx >= 0 && idx < (int) probes.size()) {
+                    best_tokens = std::max(best_tokens, probes[idx].n_tokens);
+                }
+            }
+        } else {
+            // older node: "longest" counts a run from index 0, useless here
+            const int longest = j.value("longest", 0);
+            if (longest > 0 && longest <= (int) probes.size()) {
+                best_tokens = probes[longest - 1].n_tokens;
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+// P6-B: when the pool is dtype-agnostic, every fetch states which representation
+// this context can restore. The storage node transcodes on demand and echoes the
+// rotation it applied; restore then verifies both against this context's own
+// values, so a node that ignored the request fails loudly instead of silently
+// handing back a blob with the wrong rotation.
+static std::string chunk_url(const std::string & key) {
+    if (!kvo::g_cfg.xdtype) {
+        return "/v1/chunks/" + key;
+    }
+    return "/v1/chunks/" + key +
+        "?ctk=" + kvo::g_cfg.cache_type_k +
+        "&ctv=" + kvo::g_cfg.cache_type_v +
+        "&nrotk=" + std::to_string(kvo::g_cfg.n_rot_k) +
+        "&nrotv=" + std::to_string(kvo::g_cfg.n_rot_v);
+}
+
+// "fetch failed at chunk 0" on its own is undiagnosable: a 404 (key not there), a
+// 400 (the storage node rejected the dtype request) and a transport error all look
+// identical from the caller. Print the status and the node's own error text, capped
+// so a full-cache miss storm cannot flood the log.
+static void log_fetch_failure(const std::string & url, const httplib::Result & res) {
+    static std::atomic<int> n_logged{0};
+    if (n_logged.fetch_add(1) >= 5) {
+        return;
+    }
+    if (!res) {
+        fprintf(stderr, "kv offload: fetch %s -> no response (%s)\n",
+                url.c_str(), httplib::to_string(res.error()).c_str());
+    } else {
+        std::string body = res->body.substr(0, 300);
+        fprintf(stderr, "kv offload: fetch %s -> HTTP %d %s\n",
+                url.c_str(), res->status, body.c_str());
+    }
+    fflush(stderr);
+}
+
+bool fetch_chunk(const std::string & key, std::vector<uint8_t> & out) {
+    if (!g_cfg.enabled) {
+        return false;
+    }
+
+    const std::string url = chunk_url(key);
+    std::lock_guard<std::mutex> lock(g_cli_mutex);
+    auto res = client().Get(url.c_str());
+    if (!res || res->status != 200) {
+        log_fetch_failure(url, res);
+        return false;
+    }
+
+    out.assign(res->body.begin(), res->body.end());
+    return true;
+}
+
+// Per-thread connection for the parallel fetcher. httplib::Client is not
+// thread-safe and the shared client() is mutex-guarded, so going through it
+// would serialise the downloads again — defeating the point of N workers.
+static httplib::Client & client_tls() {
+    thread_local std::unique_ptr<httplib::Client> cli;
+    if (!cli) {
+        cli.reset(new httplib::Client(kvo::g_cfg.host, kvo::g_cfg.port));
+        cli->set_connection_timeout(5, 0);
+        cli->set_read_timeout(300, 0);
+        cli->set_write_timeout(300, 0);
+        cli->set_keep_alive(true);
+        cli->set_payload_max_length(0);   // see client(): chunks are not 100 MB-bounded
+    }
+    return *cli;
+}
+
+bool fetch_chunk_par(const std::string & key, std::vector<uint8_t> & out) {
+    if (!kvo::g_cfg.enabled) {
+        return false;
+    }
+    const std::string url = chunk_url(key);
+    auto res = client_tls().Get(url.c_str());
+    if (!res || res->status != 200) {
+        log_fetch_failure(url, res);
+        return false;
+    }
+    out.assign(res->body.begin(), res->body.end());
+    return true;
+}
+
+bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
+                 const chunk_meta & meta) {
+    if (!g_cfg.enabled) {
+        return false;
+    }
+
+    // v2 descriptor. The node stores it verbatim and reports per-group stats, so a
+    // cache that "hits" can always be traced back to which object class it was.
+    nlohmann::json m = {
+        {"v",      2},
+        {"group",  g_cfg.group},
+        {"kind",   g_cfg.m == mode::opaque ? "opaque" : "chunked"},
+        {"block",  meta.block},
+        {"pos0",   meta.pos0},
+        {"pos1",   meta.pos1},
+        {"tokens", meta.n_tokens},
+        {"dtype",  g_cfg.cache_type_k + "/" + g_cfg.cache_type_v},
+        {"arch",   g_cfg.arch},
+    };
+
+    httplib::Headers headers = {
+        {"X-KVOF-Meta", m.dump()},
+        {"X-KVOF-SHA256", sha256_hex(blob.data(), blob.size())},
+        {"X-KVOF-Compress", g_cfg.compress ? "auto" : "none"},
+    };
+
+    std::lock_guard<std::mutex> lock(g_cli_mutex);
+    auto res = client().Put(("/v1/chunks/" + key).c_str(), headers,
+                            (const char *) blob.data(), blob.size(), "application/octet-stream");
+    return res && (res->status == 200);
+}
+
+void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,
+                       const chunk_meta & meta) {
+    if (!g_cfg.enabled) {
+        return;
+    }
+    if (!g_cfg.async_store) {
+        const int64_t t0 = ggml_time_us();
+        const bool ok = store_chunk(key, blob, meta);
+        std::lock_guard<std::mutex> lock(g_counters_mutex);
+        if (ok) {
+            g_counters.store_ok++;
+            g_counters.store_ms += (uint64_t) ((ggml_time_us() - t0) / 1000);
+        } else {
+            g_counters.store_failed++;
+        }
+        return;
+    }
+
+    store_worker_start();
+    {
+        std::lock_guard<std::mutex> lock(g_aq.m);
+        if (g_aq.q.size() >= ASYNC_QUEUE_MAX) {
+            std::lock_guard<std::mutex> cl(g_counters_mutex);
+            g_counters.store_dropped++;
+            fprintf(stderr, "kv offload: store queue full, dropping chunk %s (will be re-exported)\n",
+                    key.substr(0, 12).c_str());
+            return;
+        }
+        g_aq.q.push_back({key, std::move(blob), meta});
+        {
+            std::lock_guard<std::mutex> cl(g_counters_mutex);
+            g_counters.store_enqueued++;
+        }
+    }
+    g_aq.cv.notify_one();
+}
+
+counters get_counters() {
+    std::lock_guard<std::mutex> lock(g_counters_mutex);
+    return g_counters;
+}
+
+// ------------------------------------------------------------------ fetch pipeline
+
+struct fetch_pipeline::impl {
+    std::vector<std::string> keys;
+    int from = 0;
+    int to   = 0;
+    int workers = 1;
+
+    std::vector<std::thread> ths;
+    std::mutex m;
+    std::condition_variable cv;
+    std::map<int, std::vector<uint8_t>> ready; // idx -> blob (bounded)
+    int  failed = -1;   // first failed index
+    bool stop   = false;
+    std::atomic<int> cursor { 0 };  // shared work cursor for the parallel fetcher
+    int  n_done = 0;                // workers that have exited (get() fallback)
+
+    static constexpr int DEPTH = 2;   // serial pipeline depth
+    int depth_max() const { return workers > 1 ? std::max(workers * 3, 8) : DEPTH; }
+
+    // serial producer: one connection, at most DEPTH blobs buffered
+    void run() {
+        for (int i = from; i < to && !stop; i++) {
+            // wait until the consumer drains below the pipeline depth
+            {
+                std::unique_lock<std::mutex> lock(m);
+                cv.wait(lock, [this] {
+                    return stop || failed >= 0 || (int) ready.size() < DEPTH;
+                });
+            }
+            if (stop || failed >= 0) {
+                return;
+            }
+
+            std::vector<uint8_t> blob;
+            if (!fetch_chunk(keys[i], blob)) {
+                std::lock_guard<std::mutex> lock(m);
+                failed = i;
+                cv.notify_all();
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m);
+                ready.emplace(i, std::move(blob));
+            }
+            cv.notify_all();
+        }
+    }
+
+    // parallel producer: N workers, each with its own connection, pulling from
+    // a shared cursor. The consumer still imports in order, so restore order
+    // (and therefore correctness) is unchanged — only the fetch wall time moves.
+    void run_parallel() {
+        cursor.store(from);
+        const int dmax = depth_max();
+        for (int w = 0; w < workers; w++) {
+            ths.emplace_back([this, dmax] {
+                for (;;) {
+                    const int i = cursor.fetch_add(1);
+                    if (i >= to) {
+                        break;
+                    }
+                    {
+                        std::unique_lock<std::mutex> lock(m);
+                        cv.wait(lock, [this, dmax] {
+                            return stop || failed >= 0 || (int) ready.size() < dmax;
+                        });
+                        if (stop || (failed >= 0 && failed <= i)) {
+                            break;
+                        }
+                    }
+
+                    std::vector<uint8_t> blob;
+                    if (!fetch_chunk_par(keys[i], blob)) {
+                        std::lock_guard<std::mutex> lock(m);
+                        if (failed < 0 || i < failed) {
+                            failed = i;
+                        }
+                        cv.notify_all();
+                        break;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(m);
+                        ready.emplace(i, std::move(blob));
+                    }
+                    cv.notify_all();
+                }
+                // a worker that exits must never leave the consumer waiting forever
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    n_done++;
+                }
+                cv.notify_all();
+            });
+        }
+    }
+};
+
+fetch_pipeline::fetch_pipeline(const std::vector<std::string> & keys, int from, int to) {
+    p = new impl;
+    p->keys = keys;
+    p->from = from;
+    p->to   = to;
+    p->workers = std::max(1, g_cfg.fetch_workers);
+    if (g_cfg.prefetch && from < to) {
+        if (p->workers > 1) {
+            p->run_parallel();
+        } else {
+            p->ths.emplace_back([ip = p] { ip->run(); });
+        }
+    } else {
+        p->to = from; // pass-through mode: get() fetches synchronously
+    }
+}
+
+fetch_pipeline::~fetch_pipeline() {
+    if (p == nullptr) {
+        return;
+    }
+    stop();
+    delete p;
+    p = nullptr;
+}
+
+void fetch_pipeline::stop() {
+    if (p == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(p->m);
+        p->stop = true;
+    }
+    p->cv.notify_all();
+    for (auto & t : p->ths) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    p->ths.clear();
+}
+bool fetch_pipeline::get(int idx, std::vector<uint8_t> & out) {
+    if (p->from >= p->to) {
+        // pass-through mode (prefetch disabled)
+        if (idx < p->from || idx >= (int) p->keys.size()) {
+            return false;
+        }
+        return fetch_chunk(p->keys[idx], out);
+    }
+    std::unique_lock<std::mutex> lock(p->m);
+    p->cv.wait(lock, [&] {
+        return p->ready.count(idx) || (p->failed >= 0 && p->failed <= idx)
+               || p->stop || (p->workers > 1 && p->n_done >= p->workers);
+    });
+    auto it = p->ready.find(idx);
+    if (it == p->ready.end()) {
+        return false;
+    }
+    out = std::move(it->second);
+    p->ready.erase(it);
+    lock.unlock();
+    p->cv.notify_all(); // wake the producer if it hit the depth limit
+    return true;
+}
+
+} // namespace kvo

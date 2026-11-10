@@ -1,0 +1,169 @@
+#pragma once
+
+// KV cache offload client for llama-server
+//
+// Part of the KV cache offload experiment (see kv-offload-llamacpp-plan.md).
+// Implements the compute-node side of the two-level cache:
+//   - level 1: in-process slot prefix reuse (native llama-server)
+//   - level 2: this module - chunked, chain-hashed KV prefix states stored on
+//     a remote storage node (kvoffload/server.py or equivalent)
+//
+// Design notes:
+//   - chunk keys are chained SHA256 over token ids (NOT text): key_i =
+//     SHA256(fp || key_{i-1} || pack_u32le(tokens[i*C : (i+1)*C])), so keys
+//     are position-dependent, deduplicated and tokenizer-portable.
+//   - integrity: sha256 sent via X-KVOF-SHA256 header, verified by the node.
+//   - every object carries a v2 descriptor in X-KVOF-Meta (group / kind /
+//     block / pos range / dtype) so the node can report per-group stats and
+//     reject a fetch that asks for the wrong object class.
+//
+// Two storage modes, chosen from the model's attention structure:
+//
+//   mode::chunked  - all layers use paged attention (dense Llama/Qwen2.5/Qwen3,
+//                    SWA and compressed-sparse hybrids included). One object per
+//                    C-token chunk, restored by range-copying cells.
+//
+//   mode::opaque   - at least one layer keeps a recurrent state (Mamba / GDN /
+//                    KDA hybrids: qwen35, Qwen3-Next, Kimi-Linear/K3). That state
+//                    is ONE cell whose position is the end of the sequence, so a
+//                    per-chunk export would stamp an end-of-sequence state onto
+//                    every chunk (restores "succeed" and then force a full
+//                    re-prefill). Instead the whole prefix [0, n) is exported as
+//                    one opaque object: convolutions + SSM state + attention KV
+//                    travel together, so the restored state is position-exact by
+//                    construction. Granularity degrades from C tokens to one
+//                    turn's prompt, which is the price of correctness.
+
+#include "llama.h"
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace kvo {
+
+enum class mode {
+    off,      // disabled
+    chunked,  // paged attention only: one object per chunk
+    opaque,   // recurrent layers present: one object per prefix
+};
+
+struct config {
+    bool                 enabled      = false;
+    mode                 m            = mode::off;
+    std::string          url;           // base url, e.g. http://127.0.0.1:17801
+    std::string          host;
+    int                  port         = 0;
+    int                  chunk_size   = 256;  // tokens per chunk (chunked mode; probe grid in opaque)
+    int                  reserved_seq = -1;   // temp sequence for range export/import
+    std::vector<uint8_t> fp;                  // model fingerprint (32 bytes)
+    bool                 async_store  = true;  // background PUT of exported chunks
+    bool                 prefetch     = true;  // overlap chunk fetch with chunk import
+    int                  fetch_workers = 1;    // parallel fetch connections (1 = serial)
+    bool                 compress     = true;  // ask the node to compress (off for opaque)
+
+    // P6-B (cross-dtype pool): when on, the fingerprint stops depending on the KV
+    // cache dtype and fetches ask the node to transcode to this context's dtype.
+    // Default off - the on-disk keys of every existing store stay valid.
+    bool                 xdtype       = false;
+    std::string          cache_type_k;         // e.g. "f16", "q8_0"
+    std::string          cache_type_v;
+    uint32_t             n_rot_k      = 0;     // rotation block size in effect here
+    uint32_t             n_rot_v      = 0;
+
+    // v2 descriptor fields (sent with every PUT, reported per group by the node)
+    std::string          group;                // object group: "attn" or "recr"
+    std::string          arch;                 // model architecture name
+};
+
+extern config g_cfg;
+
+// compute fingerprint + validate url; url empty = disabled.
+// cache_type_k/v names are part of the fingerprint: blobs contain raw KV tensor
+// rows of that dtype, so a mismatched dtype must never restore.
+//
+// policy: "auto" | "chunked" | "opaque" | "off"
+//   auto    - chunked for paged-attention models, opaque when recurrent layers exist
+//   chunked - force chunked; refused (disabled) on a recurrent model, because such
+//             a cache hits, restores and still recomputes everything
+//   opaque  - force the whole-prefix path
+//   off     - never cache
+bool init(const std::string & url, int chunk_size, int reserved_seq,
+          const llama_model * model, const std::string & model_path,
+          const std::string & cache_type_k, const std::string & cache_type_v,
+          bool xdtype, uint32_t n_rot_k, uint32_t n_rot_v,
+          bool has_recurrent, const std::string & policy);
+
+void shutdown();
+
+// v2 descriptor attached to an object. block == 0 in opaque mode.
+struct chunk_meta {
+    int block    = 0;
+    int pos0     = 0;
+    int pos1     = 0;
+    int n_tokens = 0;
+};
+
+// chained prefix keys for the complete chunks of `tokens` (chunked mode)
+std::vector<std::string> prefix_keys(const std::vector<llama_token> & tokens,
+                                     int chunk_size);
+
+// opaque mode: one candidate per prefix length, so a growing conversation can
+// resume at the longest prefix that was exported. The set is the chunk grid
+// (C, 2C, ...) plus the exact end of the prompt: exports land on prompt ends,
+// not necessarily on a chunk boundary.
+struct probe {
+    int         n_tokens = 0;
+    std::string key;
+};
+std::vector<probe> probe_keys(const std::vector<llama_token> & tokens, int chunk_size);
+
+// key for exactly tokens[0, tokens.size())
+std::string whole_key(const std::vector<llama_token> & tokens);
+
+// longest consecutive prefix of `keys` present on the storage node (chunked)
+bool lookup_longest(const std::vector<std::string> & keys, int & longest);
+
+// largest probe present, not necessarily at index 0 (opaque). best_tokens = 0 on miss.
+bool lookup_any(const std::vector<probe> & probes, int & best_tokens);
+
+bool fetch_chunk(const std::string & key, std::vector<uint8_t> & out);
+bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
+                 const chunk_meta & meta = {});
+
+// enqueue a chunk for background upload (async_store = true) or store inline.
+// blobs are moved in; drops (queue full) are self-healing: the next export
+// pass re-detects missing chunks via lookup and re-stores them.
+void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,
+                       const chunk_meta & meta = {});
+
+// counters for the experiment report
+struct counters {
+    uint64_t store_enqueued = 0;  // chunks handed to the async queue
+    uint64_t store_ok       = 0;  // PUTs acknowledged by the node
+    uint64_t store_failed   = 0;
+    uint64_t store_dropped  = 0;  // queue overflow
+    uint64_t fetch_ok       = 0;
+    uint64_t fetch_failed   = 0;
+    uint64_t store_ms       = 0;  // time spent in PUT (worker thread)
+};
+counters get_counters();
+
+// overlaps network fetch of chunks [from, to) with their sequential import.
+// get(i) blocks until blob i is available; fails on fetch error or stop.
+// not thread-safe for concurrent get() calls (single consumer, server loop).
+class fetch_pipeline {
+public:
+    fetch_pipeline(const std::vector<std::string> & keys, int from, int to);
+    ~fetch_pipeline();
+
+    bool get(int idx, std::vector<uint8_t> & out);
+    void stop();
+
+private:
+    struct impl;
+    impl * p;
+};
+
+} // namespace kvo
