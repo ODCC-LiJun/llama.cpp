@@ -129,6 +129,13 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_parallel = 4;
             params.kv_unified = true;
         }
+
+        if (!params.kvo_offload_url.empty()) {
+            // KV offload needs one extra sequence id for range export/import
+            params.n_parallel += 1;
+            SRV_INF("kv offload enabled (%s), n_parallel bumped to %d, last slot reserved\n",
+                    params.kvo_offload_url.c_str(), params.n_parallel);
+        }
     }
 
     // size the KV pool from --kv-unified-per-slot, unless the user pinned it with -c

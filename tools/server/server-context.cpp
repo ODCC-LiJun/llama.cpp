@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-stream.h"
+#include "kvoffload.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -309,6 +310,9 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+
+    // KV offload: this slot's sequence id is reserved as the offload temp sequence
+    bool kvo_reserved = false;
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -1482,9 +1486,27 @@ private:
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
 
+        // KV cache offload: init client with a fingerprint of the loaded model
+        if (!params_base.kvo_offload_url.empty()) {
+            if (kvo::init(params_base.kvo_offload_url, params_base.kvo_chunk_size,
+                          params_base.n_parallel - 1, model_tgt, params_base.model.path,
+                          ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
+                          params_base.kvo_xdtype,
+                          llama_kv_cache_rot_k(ctx_tgt), llama_kv_cache_rot_v(ctx_tgt),
+                          llama_memory_has_recurrent(ctx_tgt), params_base.kvo_arch_policy)) {
+                kvo::g_cfg.async_store = params_base.kvo_async_store;
+                kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
+                kvo::g_cfg.fetch_workers = params_base.kvo_fetch_workers;
+            }
+        }
+
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
+        }
+
+        if (kvo::g_cfg.enabled) {
+            slots.back().kvo_reserved = true;
         }
 
         // try speculative decoding
@@ -1800,13 +1822,18 @@ private:
         bool update_cache = false;
 
         // if a specific slot is requested, use it (still goes through cache update logic below)
-        if (task.id_slot != -1) {
-            ret = get_slot_by_id(task.id_slot);
-            if (ret) {
-                // a busy slot is returned untouched, the caller defers the task
-                if (ret->is_processing()) {
-                    return ret;
-                }
+            if (task.id_slot != -1) {
+                ret = get_slot_by_id(task.id_slot);
+                if (ret) {
+                    // a busy slot is returned untouched, the caller defers the task
+                    if (ret->is_processing()) {
+                        return ret;
+                    }
+
+                    // never launch onto the kv offload reserved slot
+                    if (ret->kvo_reserved) {
+                        return nullptr;
+                    }
 
                 SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
             }
@@ -1818,6 +1845,11 @@ private:
 
             for (server_slot & slot : slots) {
                 if (task.id_slot != -1 && slot.id != task.id_slot) {
+                    continue;
+                }
+
+                // skip the slot if it is reserved for kv offload
+                if (slot.kvo_reserved) {
                     continue;
                 }
 
@@ -2653,7 +2685,7 @@ private:
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && slot.id != exclude_id_slot) {
+            if (!slot.is_processing() && slot.id != exclude_id_slot && !slot.kvo_reserved) {
                 free_slots.push_back(&slot);
             }
         }
@@ -3537,6 +3569,314 @@ private:
         return false;
     }
 
+    // Opaque mode (recurrent hybrid models: Mamba / GDN / KDA).
+    //
+    // One object per exported prefix. The object holds the recurrent state cells
+    // together with the attention KV, so its position metadata is exact by
+    // construction. Restoring a *shorter* prefix than what was exported is not
+    // possible -- the recurrent state is a function of the entire history, not of a
+    // chunk -- which is exactly why these models cannot use the chunked path.
+    int kvo_restore_opaque(server_slot & slot, const server_tokens & input_tokens, int n_past_in) {
+        const int n_total = (int) input_tokens.size();
+        if (n_total == 0) {
+            return n_past_in;
+        }
+
+        std::vector<llama_token> toks((size_t) n_total);
+        for (int i = 0; i < n_total; i++) {
+            toks[i] = input_tokens[i];
+        }
+
+        const auto probes = kvo::probe_keys(toks, kvo::g_cfg.chunk_size);
+        int L = 0;
+        if (!kvo::lookup_any(probes, L) || L <= n_past_in || L > n_total) {
+            return n_past_in;
+        }
+
+        const std::string key = kvo::whole_key(llama_tokens(toks.begin(), toks.begin() + L));
+
+        SLT_INF(slot, "kv offload: opaque hit at %d/%d tokens (in-process n_past = %d)\n",
+                L, n_total, n_past_in);
+
+        std::vector<uint8_t> blob;
+        if (!kvo::fetch_chunk(key, blob)) {
+            SLT_WRN(slot, "%s", "kv offload: opaque fetch failed, recomputing");
+            return n_past_in;
+        }
+
+        // Same two-step dance as the chunked path: state read clears the destination
+        // sequence first, so it lands on the reserved sequence and is merged after.
+        if (llama_state_seq_set_data(slot.ctx_tgt, blob.data(), blob.size(), kvo::g_cfg.reserved_seq) == 0) {
+            SLT_WRN(slot, "%s", "kv offload: opaque state read failed, recomputing");
+            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+            return n_past_in;
+        }
+
+        // the blob describes absolute positions [0, L): replace the slot's sequence
+        slot.mem.seq_rm(slot.id, 0, -1);
+        slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, 0, L);
+        slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+
+        // For hybrid memory seq_pos_max is min(attention_max, recurrent_max). A short
+        // value means the recurrent cell did not travel with the blob, and continuing
+        // would compute against a state from the wrong position -- worse than a miss.
+        const int pos_max = (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
+        if (pos_max + 1 < L) {
+            SLT_WRN(slot, "kv offload: opaque restore incomplete (pos_max = %d, want %d), recomputing\n",
+                    pos_max, L - 1);
+            slot.mem.seq_rm(slot.id, 0, -1);
+            return n_past_in;
+        }
+
+        llama_tokens pre(toks.begin(), toks.begin() + L);
+        slot.prompt.clear();
+        slot.prompt.tokens = server_tokens(pre, false);
+
+        SLT_INF(slot, "kv offload: restored %d tokens from one opaque object (%.1f MiB), "
+                "memory seq_pos_max = %d\n",
+                L, blob.size() / (1024.0 * 1024.0), pos_max);
+        return L;
+    }
+
+    // KV cache offload: restore the longest chain of chunks stored on the storage node
+    // that covers positions [0, hit) of `input_tokens`. Returns the (possibly unchanged)
+    // number of cached tokens. All positions in [0, returned) are backed by KV cells.
+    int kvo_restore_prefix(server_slot & slot, const server_tokens & input_tokens, int n_past_in) {
+        if (kvo::g_cfg.m == kvo::mode::opaque) {
+            return kvo_restore_opaque(slot, input_tokens, n_past_in);
+        }
+
+        const int C = kvo::g_cfg.chunk_size;
+        const int n_total = (int) input_tokens.size();
+        const int n_avail = n_total / C;
+        if (n_avail == 0) {
+            return n_past_in;
+        }
+
+        std::vector<llama_token> toks((size_t) n_avail * C);
+        for (int i = 0; i < n_avail * C; i++) {
+            toks[i] = input_tokens[i];
+        }
+
+        const auto keys = kvo::prefix_keys(toks, C);
+        int L = 0;
+        if (!kvo::lookup_longest(keys, L) || L == 0) {
+            return n_past_in;
+        }
+
+        const int hit = L * C;
+        // align the in-process cache down to a chunk boundary so restored chunks
+        // never overlap positions that are already in the slot's sequence
+        const int base = (n_past_in / C) * C;
+        if (hit <= base) {
+            return n_past_in;
+        }
+
+        SLT_INF(slot, "kv offload: storage node hit %d/%d chunks (%d tokens, in-process n_past = %d)\n",
+                L, (int) keys.size(), hit, n_past_in);
+
+        // drop the mid-chunk tail of the in-process cache; it will be recomputed
+        slot.mem.seq_rm(slot.id, base, -1);
+
+        // pipeline: network fetch of chunk i+1 overlaps the import of chunk i
+        kvo::fetch_pipeline pipe(keys, base / C, L);
+
+        int restored = base;
+        for (int i = base / C; i < L; i++) {
+            std::vector<uint8_t> blob;
+            if (!pipe.get(i, blob)) {
+                SLT_WRN(slot, "kv offload: fetch failed at chunk %d, stopping at %d tokens\n", i, restored);
+                break;
+            }
+            // restore the chunk into the reserved temp sequence, then merge into the slot:
+            // state read clears the destination sequence first, so it must not target the slot directly
+            if (llama_state_seq_set_data(slot.ctx_tgt, blob.data(), blob.size(), kvo::g_cfg.reserved_seq) == 0) {
+                SLT_WRN(slot, "kv offload: state read failed at chunk %d, stopping at %d tokens\n", i, restored);
+                break;
+            }
+            slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, i * C, (i + 1) * C);
+            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+            restored = (i + 1) * C;
+        }
+
+        if (restored <= base) {
+            // nothing was restored; cells [base, n_past_in) were dropped above,
+            // the caller recomputes them (n_past shrinks back to `base`)
+            return base;
+        }
+
+        // For hybrid memory (llama_memory_hybrid) seq_pos_max() is the MIN over the
+        // attention and recurrent sub-caches, and the recurrent state is a single cell
+        // that sits at the END of the whole sequence. seq_cp() over a chunk range never
+        // carries that cell, so the recurrent sub-cache stays empty for this sequence
+        // and the reported position collapses to -1 even though every chunk restored
+        // cleanly. Logging both numbers separates "restore failed" from "restored, but
+        // the position query cannot see it" -- from the outside they look identical:
+        // a full prefill.
+        SLT_INF(slot, "kv offload: restored %d tokens, memory seq_pos_max = %d\n",
+                restored, (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id));
+
+        llama_tokens pre(toks.begin(), toks.begin() + restored);
+        slot.prompt.clear();
+        slot.prompt.tokens = server_tokens(pre, false);
+
+        return restored;
+    }
+
+    // KV cache offload: export complete chunks of the slot's current sequence that
+    // are not yet on the storage node. Called once when a request finishes.
+    void kvo_export_slot(server_slot & slot) {
+        if (!kvo::g_cfg.enabled || ctx_dft || slot.prompt.tokens.has_mtmd) {
+            return;
+        }
+        if (kvo::g_cfg.m == kvo::mode::opaque) {
+            kvo_export_opaque(slot);
+            return;
+        }
+
+        const int C = kvo::g_cfg.chunk_size;
+        const int n = slot.prompt.n_tokens();
+        const int n_chunks = n / C;
+        if (n_chunks == 0) {
+            return;
+        }
+
+        std::vector<llama_token> toks((size_t) n_chunks * C);
+        for (int i = 0; i < n_chunks * C; i++) {
+            toks[i] = slot.prompt.tokens[i];
+        }
+
+        const auto keys = kvo::prefix_keys(toks, C);
+        int L = 0;
+        if (!kvo::lookup_longest(keys, L)) {
+            return;
+        }
+        if (L >= n_chunks) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+        // v2: every object carries its descriptor (group / kind / block / pos range),
+        // so the node can account per group and a later restore can tell "same
+        // prefix, different object class" apart from "missing".
+        struct pending_obj {
+            std::string          key;
+            std::vector<uint8_t> blob;
+            int                  idx = 0;   // chunk index, for pos0/pos1
+        };
+        std::vector<pending_obj> pending;
+        size_t bytes = 0;
+        for (int i = L; i < n_chunks; i++) {
+            slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, i * C, (i + 1) * C);
+            const size_t sz = llama_state_seq_get_size(slot.ctx_tgt, kvo::g_cfg.reserved_seq);
+            std::vector<uint8_t> buf(sz);
+            const bool ok = llama_state_seq_get_data(slot.ctx_tgt, buf.data(), sz, kvo::g_cfg.reserved_seq) != 0;
+            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+            if (!ok) {
+                SLT_WRN(slot, "kv offload: export stopped at chunk %d\n", i);
+                break;
+            }
+            bytes += sz;
+            pending.push_back({keys[i], std::move(buf), i});
+        }
+
+        if (!pending.empty()) {
+            if (kvo::g_cfg.async_store) {
+                for (auto & obj : pending) {
+                    kvo::chunk_meta meta;
+                    meta.block    = C;
+                    meta.pos0     = obj.idx * C;
+                    meta.pos1     = (obj.idx + 1) * C;
+                    meta.n_tokens = C;
+                    kvo::store_chunk_async(obj.key, std::move(obj.blob), meta);
+                }
+                SLT_INF(slot, "kv offload: serialized %d chunks (%d tokens, %.1f MiB) in %.1f ms, "
+                        "upload queued async\n",
+                        (int) pending.size(), (int) pending.size() * C, bytes / (1024.0 * 1024.0),
+                        (ggml_time_us() - t_start) / 1000.0);
+            } else {
+                int stored = 0;
+                for (auto & obj : pending) {
+                    kvo::chunk_meta meta;
+                    meta.block    = C;
+                    meta.pos0     = obj.idx * C;
+                    meta.pos1     = (obj.idx + 1) * C;
+                    meta.n_tokens = C;
+                    if (!kvo::store_chunk(obj.key, obj.blob, meta)) {
+                        SLT_WRN(slot, "kv offload: export stopped at chunk %d\n", L + stored);
+                        break;
+                    }
+                    stored++;
+                }
+                SLT_INF(slot, "kv offload: exported %d chunks (%d tokens, %.1f MiB) in %.1f ms (sync)\n",
+                        stored, stored * C, bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+            }
+        }
+    }
+
+    // Opaque export: the whole finished prefix as ONE object.
+    //
+    // This is the recurrent-hybrid counterpart of kvo_export_slot. It costs one
+    // sequence-wide state serialization instead of one per chunk, and it duplicates
+    // the attention KV on every turn (turn n stores [0, n) again). That write
+    // amplification is the honest price of a state that cannot be sliced: a
+    // chunk-boundary snapshot would have to be taken *while* prefill crosses the
+    // boundary, which the engine cannot do without splitting prefill at n_batch = C.
+    void kvo_export_opaque(server_slot & slot) {
+        const int n = slot.prompt.n_tokens();
+        // below one chunk there is nothing worth storing: the object would be as
+        // large as a re-prefill and only reusable by an exactly identical prompt.
+        if (n < kvo::g_cfg.chunk_size) {
+            return;
+        }
+
+        std::vector<llama_token> toks((size_t) n);
+        for (int i = 0; i < n; i++) {
+            toks[i] = slot.prompt.tokens[i];
+        }
+
+        const std::string key = kvo::whole_key(toks);
+        if (key.empty()) {
+            return;
+        }
+
+        std::vector<std::string> probe_one{key};
+        int have = 0;
+        if (kvo::lookup_longest(probe_one, have) && have == 1) {
+            return; // this exact prefix is already on the node
+        }
+
+        const int64_t t_start = ggml_time_us();
+        slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, 0, n);
+        const size_t sz = llama_state_seq_get_size(slot.ctx_tgt, kvo::g_cfg.reserved_seq);
+        std::vector<uint8_t> buf(sz);
+        const bool ok = sz > 0 &&
+            llama_state_seq_get_data(slot.ctx_tgt, buf.data(), sz, kvo::g_cfg.reserved_seq) != 0;
+        slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+        if (!ok) {
+            SLT_WRN(slot, "kv offload: opaque export failed at %d tokens\n", n);
+            return;
+        }
+
+        kvo::chunk_meta meta;
+        meta.block    = 0;          // not a chunk: one object covers the whole prefix
+        meta.pos0     = 0;
+        meta.pos1     = n;
+        meta.n_tokens = n;
+
+        if (kvo::g_cfg.async_store) {
+            kvo::store_chunk_async(key, std::move(buf), meta);
+            SLT_INF(slot, "kv offload: serialized 1 opaque object (%d tokens, %.1f MiB) in %.1f ms, "
+                    "upload queued async\n",
+                    n, sz / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+        } else {
+            const bool stored = kvo::store_chunk(key, buf, meta);
+            SLT_INF(slot, "kv offload: exported 1 opaque object (%d tokens, %.1f MiB) in %.1f ms (sync, %s)\n",
+                    n, sz / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                    stored ? "ok" : "failed");
+        }
+    }
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -4182,6 +4522,15 @@ private:
                             } else {
                                 // if we don't cache the prompt, we have to remove all previous tokens
                                 n_past = 0;
+                            }
+
+                            // KV cache offload: restore the longest stored prefix of the
+                            // new prompt from the storage node (level-2 cache), chunk-aligned
+                            if (kvo::g_cfg.enabled && slot.task->params.cache_prompt && !slot.task->is_stateless()
+                                    && !ctx_dft && !input_tokens.has_mtmd) {
+                                n_past = kvo_restore_prefix(slot, input_tokens, n_past);
+                                SLT_INF(slot, "kv offload: caller n_past = %d, prompt has %d, task has %d\n",
+                                        n_past, (int) slot.prompt.n_tokens(), slot.task->n_tokens());
                             }
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
@@ -4905,6 +5254,7 @@ private:
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
                 slot.print_timings();
+                kvo_export_slot(slot);
                 send_final_response(slot);
                 slot.release();
 
