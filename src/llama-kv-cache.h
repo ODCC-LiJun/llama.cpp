@@ -19,6 +19,12 @@ struct llama_context;
 
 class llama_kv_cache : public llama_memory_i {
 public:
+    // P6-B: the rotation block size is part of the on-disk blob contract - restore
+    // rejects a blob whose header disagrees (state_read_data), so the offload client
+    // must learn it here to ask a storage node for a dtype it did not write itself.
+    uint32_t get_n_rot_k() const { return n_rot_k; }
+    uint32_t get_n_rot_v() const { return n_rot_v; }
+
     struct stream_copy_info {
         bool empty() const {
             assert(ssrc.size() == sdst.size());

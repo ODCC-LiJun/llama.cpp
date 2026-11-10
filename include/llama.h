@@ -593,6 +593,22 @@ extern "C" {
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
+    // KV cache offload (P6-B): attention rotation block size in effect for this
+    // context. 0 means "no rotation". A serialized KV blob carries these values in
+    // its header and restore rejects any mismatch, so a storage node that keeps a
+    // dtype-agnostic copy must be asked for exactly these.
+    LLAMA_API uint32_t llama_kv_cache_rot_k(const struct llama_context * ctx);
+    LLAMA_API uint32_t llama_kv_cache_rot_v(const struct llama_context * ctx);
+
+    // KV cache offload: true when this context's memory also carries a recurrent
+    // (linear-attention) sub-cache, i.e. a hybrid architecture. Such a state is a
+    // single cell pinned to the END of the sequence, so it cannot be split along the
+    // same chunk boundaries as the attention cells: restoring an attention prefix
+    // brings along a recurrent state whose position lies far ahead of that prefix.
+    // Callers that store prefixes must refuse to cache rather than store something
+    // that only restores correctly by accident.
+    LLAMA_API bool llama_memory_has_recurrent(const struct llama_context * ctx);
+
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 

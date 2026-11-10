@@ -6,7 +6,11 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -961,6 +965,53 @@ uint32_t llama_context::n_threads_batch() const {
 
 llama_memory_t llama_context::get_memory() const {
     return memory.get();
+}
+
+// P6-B: expose the attention rotation block size so the KV offload client can ask a
+// storage node for a transcode that will actually be accepted by state_read_data().
+//
+// "Not a plain llama_kv_cache" does NOT mean "no rotation": a hybrid model keeps its
+// attention layers in a llama_kv_cache nested one or two levels down, and those layers
+// rotate exactly like any other. Returning 0 there makes the client request an
+// unrotated blob, which state_read_data() then rejects with
+// "incompatible key rotation (0 instead of 256)" -- and the failure only appears on
+// hybrid architectures (Qwen3.5-class linear-attention models), never on the
+// pure-attention models used in the earlier experiments.
+static const llama_kv_cache * ctx_kv_cache(const llama_context * ctx) {
+    if (ctx == nullptr) {
+        return nullptr;
+    }
+    const auto * mem = ctx->get_memory();
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return kv;
+    }
+    if (const auto * hy = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return hy->get_mem_attn();
+    }
+    if (const auto * hw = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+        // the base and the SWA cache share type/rotation; either one answers the query
+        return hw->get_mem_attn() ? hw->get_mem_attn()->get_base() : nullptr;
+    }
+    return nullptr;
+}
+
+uint32_t llama_kv_cache_rot_k(const llama_context * ctx) {
+    const auto * kv = ctx_kv_cache(ctx);
+    return kv ? kv->get_n_rot_k() : 0;
+}
+
+uint32_t llama_kv_cache_rot_v(const llama_context * ctx) {
+    const auto * kv = ctx_kv_cache(ctx);
+    return kv ? kv->get_n_rot_v() : 0;
+}
+
+bool llama_memory_has_recurrent(const llama_context * ctx) {
+    if (ctx == nullptr) {
+        return false;
+    }
+    const auto * mem = ctx->get_memory();
+    return dynamic_cast<const llama_memory_hybrid *>(mem) != nullptr
+        || dynamic_cast<const llama_memory_hybrid_iswa *>(mem) != nullptr;
 }
 
 bool llama_context::memory_update(bool optimize) {
