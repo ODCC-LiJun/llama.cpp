@@ -651,7 +651,9 @@ struct common_params {
     bool        kvo_prefetch    = true;  // overlap chunk fetch with chunk import on restore
     int32_t     kvo_fetch_workers = 1;   // parallel fetch connections (1 = serial pipeline)
     bool        kvo_xdtype = false;      // P6-B: dtype-agnostic pool, transcode on fetch
-    std::string kvo_arch_policy = "auto"; // v2: auto | chunked | opaque | off
+    std::string kvo_arch_policy = "auto"; // v3: auto | chunked | opaque | tiered | off
+    int32_t     kvo_window_ttl = 180;     // v3: seconds, recurrent/SWA window state TTL
+    int32_t     kvo_replay_tokens = 128;  // v3: bounded replay window on window miss
 
     // llama-connect params
     bool        server_connect      = false;

@@ -1497,6 +1497,8 @@ private:
                 kvo::g_cfg.async_store = params_base.kvo_async_store;
                 kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
                 kvo::g_cfg.fetch_workers = params_base.kvo_fetch_workers;
+                kvo::g_cfg.window_ttl    = params_base.kvo_window_ttl;
+                kvo::g_cfg.replay_tokens = params_base.kvo_replay_tokens;
             }
         }
 
@@ -3638,12 +3640,143 @@ private:
         return L;
     }
 
+    // v3 tiered restore (DeepSeek-V4.1 style state separation).
+    //
+    // A hybrid memory holds two caches with different lifetimes:
+    //   - attention KV: position-independent, cheap to slice into chunks, worth
+    //     keeping on SSD for days  -> tier "global"
+    //   - recurrent / SWA state: pinned to the END of the sequence, only useful
+    //     inside one active conversation -> tier "window", RAM only, minutes TTL
+    //
+    // A restore is only valid when BOTH tiers cover the same token position L.
+    // If the window state is missing but attention chunks are present, we import
+    // the chunks up to the last position with a window state and let the engine
+    // replay only the remaining tokens (bounded replay) instead of re-prefilling
+    // the whole prompt. This is the mechanism that makes a hybrid model behave
+    // like a paged-attention one across turns.
+    int kvo_restore_tiered(server_slot & slot, const server_tokens & input_tokens, int n_past_in) {
+        const int n_total = (int) input_tokens.size();
+        if (n_total == 0) {
+            return n_past_in;
+        }
+        const int C = kvo::g_cfg.chunk_size;
+        std::vector<llama_token> toks((size_t) n_total);
+        for (int i = 0; i < n_total; i++) {
+            toks[i] = input_tokens[i];
+        }
+
+        // 1) window tier: largest prefix that has a recurrent state. This is the
+        //    hard bound -- a recurrent cell from position L cannot be used at any
+        //    other position.
+        const auto wprobes = kvo::tiered_window_probes(toks);
+        int Lw = 0;
+        const bool window_ok = kvo::lookup_any(wprobes, Lw);
+        if (!window_ok || Lw == 0) {
+            if (kvo::g_cfg.has_recurrent) {
+                // A hybrid model cannot continue without the recurrent cell; the
+                // attention chunks alone would leave seq_pos_max collapsed.
+                SLT_INF(slot, "%s", "kv offload: tiered window miss, recomputing");
+                return n_past_in;
+            }
+            // Dense model: no recurrent sub-cache exists, so the window tier is
+            // only a position marker. Attention chunks can be restored on their own.
+            Lw = n_total;
+        }
+
+        // 2) attention tier: longest chunk run on the same prefix.
+        const auto akeys = kvo::tiered_attn_keys(toks, C);
+        int La = 0;
+        if (!kvo::lookup_longest(akeys, La)) {
+            La = 0;
+        }
+        int Lattn = La * C;
+
+        // Usable common position, aligned down to the chunk grid. The window
+        // state may cover more tokens than the chunks (opaque exports end at a
+        // prompt boundary), so take the min.
+        int L = kvo::g_cfg.has_recurrent ? std::min(Lw, Lattn) : Lattn;
+        L = (L / C) * C;
+        if (L <= n_past_in || L <= 0) {
+            return n_past_in;
+        }
+
+        SLT_INF(slot, "kv offload: tiered hit window=%d attn=%d -> restore %d tokens "
+                "(n_past_in = %d)\n", Lw, Lattn, L, n_past_in);
+
+        // 3) import the window (recurrent) state first. It is small (a few MB) and
+        //    RAM-resident, so this is cheap even when the attention chunks are cold.
+        //    A dense model has no recurrent sub-cache: the window object still
+        //    serves as a position marker but there is no state to import.
+        if (kvo::g_cfg.has_recurrent) {
+            // 窗口态是在 prompt 边界导出的，键落在 Lw-1（lookup 命中的探针），
+            // 不是 chunk 对齐后的 L-1——两者在 hybrid 上几乎总是不同，取错即 404。
+            const int wi = std::max(0, std::min(Lw, (int) wprobes.size()) - 1);
+            const std::string wkey = wprobes[wi].key;
+            std::vector<uint8_t> wblob;
+            if (!kvo::fetch_chunk(wkey, wblob) ||
+                !kvo::state_set(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "recr", wblob)) {
+                SLT_WRN(slot, "%s", "kv offload: window import failed, recomputing");
+                slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+                return n_past_in;
+            }
+        }
+
+        // 4) import attention chunks into the reserved sequence, then merge each
+        //    chunk into the slot. state_set(ATTN_ONLY) never touches the recurrent
+        //    sub-cache, so the window state imported above stays intact.
+        const int base = (n_past_in / C) * C;
+        if (base >= L) {
+            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+            return n_past_in;
+        }
+        slot.mem.seq_rm(slot.id, base, -1);
+
+        kvo::fetch_pipeline pipe(akeys, base / C, L / C);
+        int restored = base;
+        for (int i = base / C; i < L / C; i++) {
+            std::vector<uint8_t> ablob;
+            if (!pipe.get(i, ablob) ||
+                !kvo::state_set(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "attn", ablob)) {
+                SLT_WRN(slot, "kv offload: tiered attention chunk %d failed at %d tokens\n", i, restored);
+                break;
+            }
+            slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, i * C, (i + 1) * C);
+            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+            restored = (i + 1) * C;
+        }
+        slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+
+        if (restored <= base) {
+            return base;
+        }
+
+        // 5) bounded replay: if the window state covers tokens beyond `restored`,
+        //    drop those attention cells and let the engine recompute only that
+        //    tail, so the recurrent cell ends up at the correct position.
+        const int replay_cap = kvo::g_cfg.replay_tokens;
+        if (replay_cap > 0 && Lw > restored && (Lw - restored) <= replay_cap) {
+            slot.mem.seq_rm(slot.id, restored, -1);
+            SLT_INF(slot, "kv offload: bounded replay %d tokens (%d..%d)\n",
+                    Lw - restored, restored, Lw);
+            // prompt bookkeeping is set below with `restored`; the engine will
+            // re-decode [restored, n_total) from this position.
+        }
+
+        llama_tokens pre(toks.begin(), toks.begin() + restored);
+        slot.prompt.clear();
+        slot.prompt.tokens = server_tokens(pre, false);
+        return restored;
+    }
+
     // KV cache offload: restore the longest chain of chunks stored on the storage node
     // that covers positions [0, hit) of `input_tokens`. Returns the (possibly unchanged)
     // number of cached tokens. All positions in [0, returned) are backed by KV cells.
     int kvo_restore_prefix(server_slot & slot, const server_tokens & input_tokens, int n_past_in) {
         if (kvo::g_cfg.m == kvo::mode::opaque) {
             return kvo_restore_opaque(slot, input_tokens, n_past_in);
+        }
+        if (kvo::g_cfg.m == kvo::mode::tiered) {
+            return kvo_restore_tiered(slot, input_tokens, n_past_in);
         }
 
         const int C = kvo::g_cfg.chunk_size;
@@ -3733,6 +3866,10 @@ private:
             kvo_export_opaque(slot);
             return;
         }
+        if (kvo::g_cfg.m == kvo::mode::tiered) {
+            kvo_export_tiered(slot);
+            return;
+        }
 
         const int C = kvo::g_cfg.chunk_size;
         const int n = slot.prompt.n_tokens();
@@ -3810,6 +3947,106 @@ private:
                 }
                 SLT_INF(slot, "kv offload: exported %d chunks (%d tokens, %.1f MiB) in %.1f ms (sync)\n",
                         stored, stored * C, bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+            }
+        }
+    }
+
+    // v3 tiered export: two pools, two lifetimes.
+    //
+    //  - global/attn: per-chunk attention-only state, chained keys, long TTL.
+    //    This is the part that survives across conversations about the same book.
+    //  - window/recr: one small recurrent-state object per finished prompt, keyed
+    //    at the exact token boundary, RAM-only with a minutes TTL. It makes a
+    //    *continuing* conversation resume without a full prefill, without ever
+    //    occupying SSD capacity.
+    void kvo_export_tiered(server_slot & slot) {
+        const int n = slot.prompt.n_tokens();
+        const int C = kvo::g_cfg.chunk_size;
+        if (n < C) {
+            return;
+        }
+
+        // Only the prompt part is reusable across turns: generated tokens belong
+        // to this answer and would be a different key on the next request.
+        const int n_prompt = slot.task ? slot.task->n_tokens() : n;
+        const int n_key    = (n_prompt / C) * C;  // complete chunks only
+        std::vector<llama_token> toks((size_t) n_key);
+        for (int i = 0; i < n_key; i++) {
+            toks[i] = slot.prompt.tokens[i];
+        }
+
+        // --- global attention chunks (only those not already stored) ---
+        const auto akeys = kvo::tiered_attn_keys(toks, C);
+        int have = 0;
+        if (!kvo::lookup_longest(akeys, have)) {
+            have = 0;
+        }
+        if (have < (int) akeys.size()) {
+            const int64_t t0 = ggml_time_us();
+            size_t bytes = 0;
+            int stored = 0;
+            for (int i = have; i < (int) akeys.size(); i++) {
+                slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, i * C, (i + 1) * C);
+                std::vector<uint8_t> blob;
+                const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "attn", blob);
+                slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+                if (!ok) {
+                    SLT_WRN(slot, "kv offload: tiered attn export failed at chunk %d\n", i);
+                    break;
+                }
+                kvo::chunk_meta meta;
+                meta.block = C;
+                meta.pos0 = i * C;
+                meta.pos1 = (i + 1) * C;
+                meta.n_tokens = C;
+                if (!kvo::store_chunk(akeys[i], blob, meta)) {
+                    break;
+                }
+                bytes += blob.size();
+                stored++;
+            }
+            if (stored > 0) {
+                SLT_INF(slot, "kv offload: tiered exported %d attn chunks (%.1f MiB) in %.1f ms\n",
+                        stored, bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0);
+            }
+        }
+
+        // --- recurrent window state (short TTL, RAM only) ---
+        // The window state is PINNED TO A POSITION: the recurrent cell is a single
+        // tail cell that accumulates the whole history. Exporting it at
+        // prompt+generated length (as v2 opaque did) makes the key unreachable --
+        // the next request only sends the prompt. Export exactly at the prompt
+        // boundary, using the original task tokens, so the key matches what the
+        // next turn will probe.
+        if (kvo::g_cfg.has_recurrent && n_prompt >= C && n_prompt <= n) {
+            std::vector<llama_token> ptoks((size_t) n_prompt);
+            for (int i = 0; i < n_prompt; i++) {
+                ptoks[i] = slot.prompt.tokens[i];
+            }
+            const std::string wkey = kvo::tiered_window_key(ptoks);
+            if (!wkey.empty()) {
+                std::vector<std::string> probe{wkey};
+                int have_w = 0;
+                if (!kvo::lookup_longest(probe, have_w) || have_w == 0) {
+                    // seq_cp copies the recurrent tail regardless of the range,
+                    // so [0, n_prompt) lands a state whose position is n_prompt-1.
+                    slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, 0, n_prompt);
+                    std::vector<uint8_t> wblob;
+                    const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "recr", wblob);
+                    slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+                    if (ok && !wblob.empty()) {
+                        kvo::chunk_meta meta;
+                        meta.block = 0;
+                        meta.pos0 = 0;
+                        meta.pos1 = n_prompt;
+                        meta.n_tokens = n_prompt;
+                        if (kvo::store_window(wkey, wblob, meta)) {
+                            SLT_INF(slot, "kv offload: tiered window state %d tokens (%.1f MiB), "
+                                    "ttl=%ds\n", n_prompt, wblob.size() / (1024.0 * 1024.0),
+                                    kvo::g_cfg.window_ttl);
+                        }
+                    }
+                }
             }
         }
     }

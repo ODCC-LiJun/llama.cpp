@@ -947,6 +947,18 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// [KV-OFFLOAD v3] hybrid-memory sub-cache selectors.
+// A hybrid context owns two independent sub-caches: paged/SWA attention KV and a
+// recurrent state (Mamba / GDN / KDA). The v2 partial-state flag cannot separate
+// them: on a non-SWA hybrid PARTIAL_ONLY skips attention (so it is recurrent-only),
+// while on a hybrid-iswa it includes SWA KV as well. These two flags make the
+// choice explicit and symmetric, so a caller can store the large, position-
+// independent attention KV as long-lived chunks and the small, position-pinned
+// recurrent state as a short-lived window object (DeepSeek-V4.1 style tiering).
+// They are ignored by non-hybrid memories and combine with ON_DEVICE.
+#define LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY 4
+#define LLAMA_STATE_SEQ_FLAGS_RECR_ONLY 8
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

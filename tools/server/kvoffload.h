@@ -47,6 +47,7 @@ enum class mode {
     off,      // disabled
     chunked,  // paged attention only: one object per chunk
     opaque,   // recurrent layers present: one object per prefix
+    tiered,   // v3: hybrid split into global attention chunks + short-lived window state
 };
 
 struct config {
@@ -75,6 +76,12 @@ struct config {
     // v2 descriptor fields (sent with every PUT, reported per group by the node)
     std::string          group;                // object group: "attn" or "recr"
     std::string          arch;                 // model architecture name
+
+    // v3 tiered mode (DeepSeek-V4.1 style state separation)
+    int                  window_ttl   = 180;   // seconds; recurrent/SWA window state
+    int                  replay_tokens = 128;  // bounded replay window on window miss
+    bool                 window_ram_only = true; // keep window state off SSD
+    bool                 has_recurrent = false;  // dense models have no window sub-cache
 };
 
 extern config g_cfg;
@@ -122,6 +129,11 @@ std::vector<probe> probe_keys(const std::vector<llama_token> & tokens, int chunk
 // key for exactly tokens[0, tokens.size())
 std::string whole_key(const std::vector<llama_token> & tokens);
 
+// v3 tiered keyspaces: attention chunks (long TTL) and recurrent window (short TTL)
+std::vector<std::string> tiered_attn_keys(const std::vector<llama_token> & tokens, int chunk_size);
+std::vector<probe>       tiered_window_probes(const std::vector<llama_token> & tokens);
+std::string              tiered_window_key(const std::vector<llama_token> & tokens);
+
 // longest consecutive prefix of `keys` present on the storage node (chunked)
 bool lookup_longest(const std::vector<std::string> & keys, int & longest);
 
@@ -132,11 +144,26 @@ bool fetch_chunk(const std::string & key, std::vector<uint8_t> & out);
 bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
                  const chunk_meta & meta = {});
 
+// v3: store a window-state object with short TTL / RAM-only tier metadata.
+bool store_window(const std::string & key, const std::vector<uint8_t> & blob,
+                  const chunk_meta & meta = {});
+
 // enqueue a chunk for background upload (async_store = true) or store inline.
 // blobs are moved in; drops (queue full) are self-healing: the next export
 // pass re-detects missing chunks via lookup and re-stores them.
 void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,
                        const chunk_meta & meta = {});
+
+// v3 tiered state I/O. These wrap llama_state_seq_get/set_data_ext with the
+// sub-cache selector flags, so a hybrid model's two caches can live in two
+// different storage tiers with two different TTLs.
+//   kind = "attn" -> LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY
+//   kind = "recr" -> LLAMA_STATE_SEQ_FLAGS_RECR_ONLY
+// On a non-hybrid context "attn" means the whole KV cache (recurrent is absent).
+bool state_get(llama_context * ctx, llama_seq_id seq, const char * kind,
+               std::vector<uint8_t> & out);
+bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
+               const std::vector<uint8_t> & blob);
 
 // counters for the experiment report
 struct counters {

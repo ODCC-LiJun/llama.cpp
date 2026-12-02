@@ -293,39 +293,44 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         return false;
     }
 
-    // Architecture policy (v2). Three classes of model, three answers:
+    // Architecture policy. Four classes of answer:
     //
     //   paged attention (dense / SWA / compressed-sparse) -> chunked, as before.
     //   recurrent hybrid (Mamba, GDN, KDA: qwen35, Qwen3-Next, Kimi-Linear) ->
-    //       the recurrent state is ONE cell pinned to the end of the sequence, so
-    //       per-chunk export stamps an end-of-sequence state onto every chunk. The
-    //       restore then "succeeds" (cells land, seq_pos_max jumps ahead of the
-    //       prefix) and the server still recomputes everything. Only the
-    //       whole-prefix (opaque) path is correct for these models.
+    //       v2 forced a whole-prefix opaque object, which is position-exact but
+    //       costs ~1 GB per turn and cannot survive a changed question.
+    //       v3 tiered splits it: attention KV -> long-lived chunked keyspace,
+    //       recurrent state -> short-lived window keyspace in RAM. Both must hit
+    //       at the same token position for a restore to be usable; a window miss
+    //       is repaired by bounded replay of the last N tokens.
     //   policy off -> never cache.
     //
-    // "chunked" on a recurrent model is refused instead of silently degraded:
-    // a hit rate that reports 6/6 while prefill_n stays at the full prompt is a
-    // false signal, and it is indistinguishable from a broken storage node.
+    // "chunked" on a recurrent model is still refused: importing attention cells
+    // without the recurrent tail leaves seq_pos_max collapsed and the engine
+    // silently re-prefills, which is indistinguishable from a broken store.
     mode m = mode::off;
     if (policy == "off") {
         fprintf(stderr, "%s: KV offload disabled by --kv-arch-policy off\n", __func__);
         fflush(stderr);
         return false;
     }
-    if (has_recurrent) {
+    if (policy == "tiered") {
+        // Explicit override works for both hybrid and dense models; a dense model
+        // simply has no window tier and behaves like chunked.
+        m = mode::tiered;
+    } else if (has_recurrent) {
         if (policy == "chunked") {
             fprintf(stderr, "%s: KV offload disabled: this model has recurrent "
                     "(linear-attention) layers and --kv-arch-policy chunked cannot "
-                    "represent them -- use auto/opaque, or the cache will hit, "
+                    "represent them -- use auto/tiered/opaque, or the cache will hit, "
                     "restore a state from the wrong position and recompute anyway\n",
                     __func__);
             fflush(stderr);
             return false;
         }
-        m = mode::opaque;
+        m = (policy == "opaque") ? mode::opaque : mode::tiered;
     } else {
-        m = mode::chunked;
+        m = (policy == "opaque") ? mode::opaque : mode::chunked;
     }
 
     g_cfg.url         = url;
@@ -337,6 +342,16 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     // opaque group uncompressed and let the chunked group use the node default.
     g_cfg.compress    = (m != mode::opaque);
     g_cfg.group       = (m == mode::opaque) ? "recr" : "attn";
+
+    // Tiered mode owns two keyspaces under one fingerprint:
+    //   "attn"  -> fp + "|tiered-attn"  : per-chunk attention state, long TTL
+    //   "recr"  -> fp + "|tiered-recr"  : per-prefix recurrent window, short TTL
+    // The suffix is applied per-key below (tier_fp()), not to g_cfg.fp, so the
+    // legacy chunked/opaque pools keep their exact v1/v2 keys.
+    g_cfg.window_ttl      = 180;
+    g_cfg.replay_tokens   = 128;
+    g_cfg.window_ram_only = true;
+    g_cfg.has_recurrent   = has_recurrent;
 
     // parse http://host:port
     const std::string prefix = "http://";
@@ -418,7 +433,9 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
             "reserved_seq = %d, cache_type = %s/%s, n_rot = %u/%u, compress = %s, fp = %s%s\n",
             __func__,
             m == mode::opaque ? "opaque (recurrent layers: whole-prefix objects)"
-                              : "chunked (paged attention: per-chunk objects)",
+                              : m == mode::tiered
+                                ? "tiered (attention chunks + short-lived recurrent window)"
+                                : "chunked (paged attention: per-chunk objects)",
             g_cfg.group.c_str(), url.c_str(), g_cfg.chunk_size, g_cfg.reserved_seq,
             cache_type_k.c_str(), cache_type_v.c_str(), n_rot_k, n_rot_v,
             g_cfg.compress ? "on" : "off (high-entropy state)",
@@ -476,10 +493,11 @@ std::vector<std::string> prefix_keys(const std::vector<llama_token> & tokens,
 // The opaque pool chains per TOKEN, not per chunk: a stored object must be
 // addressable at exactly the length it was exported at, and prompts end wherever
 // they end. Chunked keys are unaffected (separate keyspace, see init()).
-static void chain_step(uint8_t prev[32], bool & has_prev, const llama_token * tok, uint8_t out[32]) {
+static void chain_step_ex(const std::vector<uint8_t> & fp, uint8_t prev[32],
+                          bool & has_prev, const llama_token * tok, uint8_t out[32]) {
     sha256_ctx ctx;
     sha256_init(ctx);
-    sha256_update(ctx, g_cfg.fp.data(), g_cfg.fp.size());
+    sha256_update(ctx, fp.data(), fp.size());
     if (has_prev) {
         sha256_update(ctx, prev, 32);
     }
@@ -487,6 +505,76 @@ static void chain_step(uint8_t prev[32], bool & has_prev, const llama_token * to
     sha256_final(ctx, out);
     memcpy(prev, out, 32);
     has_prev = true;
+}
+
+static void chain_step(uint8_t prev[32], bool & has_prev, const llama_token * tok, uint8_t out[32]) {
+    chain_step_ex(g_cfg.fp, prev, has_prev, tok, out);
+}
+
+// v3: derive a keyspace-specific fingerprint. The tier suffix is hashed into a
+// fresh 32-byte prefix, so tiered objects can never collide with the legacy
+// chunked / opaque pools even though they are derived from one model fp.
+static std::vector<uint8_t> tier_fp(const char * kind) {
+    std::vector<uint8_t> out(32);
+    if (g_cfg.m != mode::tiered) {
+        return g_cfg.fp;
+    }
+    std::string src(reinterpret_cast<const char *>(g_cfg.fp.data()), g_cfg.fp.size());
+    src += "|tiered-";
+    src += kind;
+    sha256_ctx ctx;
+    sha256_init(ctx);
+    sha256_update(ctx, src.data(), src.size());
+    sha256_final(ctx, out.data());
+    return out;
+}
+
+static std::vector<std::string> tiered_chunk_keys(const std::vector<llama_token> & tokens,
+                                                  const std::vector<uint8_t> & fp, int C) {
+    std::vector<std::string> keys;
+    const size_t n_chunks = tokens.size() / (size_t) C;
+    keys.reserve(n_chunks);
+    uint8_t prev[32] = {0}, out[32] = {0};
+    bool has_prev = false;
+    for (size_t c = 0; c < n_chunks; c++) {
+        sha256_ctx ctx;
+        sha256_init(ctx);
+        sha256_update(ctx, fp.data(), fp.size());
+        if (has_prev) {
+            sha256_update(ctx, prev, 32);
+        }
+        sha256_update(ctx, tokens.data() + c * C, sizeof(llama_token) * C);
+        sha256_final(ctx, out);
+        keys.push_back(to_hex(out, 32));
+        memcpy(prev, out, 32);
+        has_prev = true;
+    }
+    return keys;
+}
+
+std::vector<std::string> tiered_attn_keys(const std::vector<llama_token> & tokens, int C) {
+    return tiered_chunk_keys(tokens, tier_fp("attn"), C);
+}
+
+std::vector<probe> tiered_window_probes(const std::vector<llama_token> & tokens) {
+    std::vector<probe> ps;
+    if (tokens.empty()) {
+        return ps;
+    }
+    const auto fp = tier_fp("recr");
+    ps.reserve(tokens.size());
+    uint8_t prev[32] = {0}, out[32] = {0};
+    bool has_prev = false;
+    for (size_t i = 0; i < tokens.size(); i++) {
+        chain_step_ex(fp, prev, has_prev, &tokens[i], out);
+        ps.push_back({(int) i + 1, to_hex(out, 32)});
+    }
+    return ps;
+}
+
+std::string tiered_window_key(const std::vector<llama_token> & tokens) {
+    const auto ps = tiered_window_probes(tokens);
+    return ps.empty() ? std::string() : ps.back().key;
 }
 
 std::string whole_key(const std::vector<llama_token> & tokens) {
@@ -676,10 +764,75 @@ bool fetch_chunk_par(const std::string & key, std::vector<uint8_t> & out) {
     return true;
 }
 
+bool state_get(llama_context * ctx, llama_seq_id seq, const char * kind,
+               std::vector<uint8_t> & out) {
+    if (!ctx) {
+        return false;
+    }
+    const llama_state_seq_flags flags =
+        (strcmp(kind, "recr") == 0) ? LLAMA_STATE_SEQ_FLAGS_RECR_ONLY
+                                    : LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    const size_t sz = llama_state_seq_get_size_ext(ctx, seq, flags);
+    if (sz == 0) {
+        return false;
+    }
+    out.resize(sz);
+    return llama_state_seq_get_data_ext(ctx, out.data(), sz, seq, flags) == sz;
+}
+
+bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
+               const std::vector<uint8_t> & blob) {
+    if (!ctx || blob.empty()) {
+        return false;
+    }
+    const llama_state_seq_flags flags =
+        (strcmp(kind, "recr") == 0) ? LLAMA_STATE_SEQ_FLAGS_RECR_ONLY
+                                    : LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    return llama_state_seq_set_data_ext(ctx, blob.data(), blob.size(), seq, flags) == blob.size();
+}
+
+// v3 tiered PUT: per-object descriptor carries tier / TTL / ram_only so the node
+// can keep the minute-scale window state out of the persistent SSD pool.
+static bool store_tiered(const std::string & key, const std::vector<uint8_t> & blob,
+                         const chunk_meta & meta, const char * tier) {
+    if (!g_cfg.enabled) {
+        return false;
+    }
+    const bool window = strcmp(tier, "window") == 0;
+    nlohmann::json m = {
+        {"v",           3},
+        {"group",       window ? "recr" : "attn"},
+        {"kind",        window ? "window" : "chunked"},
+        {"tier",        tier},
+        {"block",       meta.block},
+        {"pos0",        meta.pos0},
+        {"pos1",        meta.pos1},
+        {"tokens",      meta.n_tokens},
+        {"dtype",       g_cfg.cache_type_k + "/" + g_cfg.cache_type_v},
+        {"arch",        g_cfg.arch},
+    };
+    if (window) {
+        m["ttl_seconds"] = g_cfg.window_ttl;
+        m["ram_only"]    = g_cfg.window_ram_only;
+    }
+    httplib::Headers headers = {
+        {"X-KVOF-Meta", m.dump()},
+        {"X-KVOF-SHA256", sha256_hex(blob.data(), blob.size())},
+        {"X-KVOF-Compress", window ? "none" : "auto"},
+    };
+    std::lock_guard<std::mutex> lock(g_cli_mutex);
+    auto res = client().Put(("/v1/chunks/" + key).c_str(), headers,
+                            (const char *) blob.data(), blob.size(), "application/octet-stream");
+    return res && (res->status == 200);
+}
+
 bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
                  const chunk_meta & meta) {
     if (!g_cfg.enabled) {
         return false;
+    }
+    if (g_cfg.m == mode::tiered) {
+        return store_tiered(key, blob, meta, "global");
     }
 
     // v2 descriptor. The node stores it verbatim and reports per-group stats, so a
@@ -706,6 +859,11 @@ bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
     auto res = client().Put(("/v1/chunks/" + key).c_str(), headers,
                             (const char *) blob.data(), blob.size(), "application/octet-stream");
     return res && (res->status == 200);
+}
+
+bool store_window(const std::string & key, const std::vector<uint8_t> & blob,
+                  const chunk_meta & meta) {
+    return store_tiered(key, blob, meta, "window");
 }
 
 void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,

@@ -254,7 +254,8 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
-    if (mem_idx) {
+    // [KV-OFFLOAD v3] the indexer belongs to the attention tier: skip it for RECR_ONLY
+    if (mem_idx && !(flags & LLAMA_STATE_SEQ_FLAGS_RECR_ONLY)) {
         mem_idx->state_write(io, seq_id, flags);
     }
 }
@@ -262,6 +263,14 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
+
+    // [KV-OFFLOAD v3] RECR_ONLY is a pure suffix read: the recurrent section is
+    // second in the blob, so skipping attention/indexer here is safe as long as
+    // the writer used the same flag (which the tiered store guarantees).
+    if (flags & LLAMA_STATE_SEQ_FLAGS_RECR_ONLY) {
+        get_mem_recr()->state_read(io, seq_id, flags);
+        return;
+    }
 
     // [TAG_HYBRID_IDX_SINFO]
     // the indexer restore adopts the attention cache's layout instead of searching for cells of its own
@@ -272,7 +281,9 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
         get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
 
-        get_mem_recr()->state_read(io, seq_id, flags);
+        if (!(flags & LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY)) {
+            get_mem_recr()->state_read(io, seq_id, flags);
+        }
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {

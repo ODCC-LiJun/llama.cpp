@@ -3683,21 +3683,42 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_OFFLOAD_XDTYPE"));
     add_opt(common_arg(
-        {"--kv-arch-policy"}, "{auto,chunked,opaque,off}",
+        {"--kv-arch-policy"}, "{auto,chunked,opaque,tiered,off}",
         "how to cache a model whose layer mix is not plain paged attention (default: auto)\n"
-        "  auto    - chunked for paged attention, opaque when recurrent (Mamba/GDN/KDA) layers exist\n"
+        "  auto    - chunked for paged attention, tiered when recurrent (Mamba/GDN/KDA) layers exist\n"
         "  chunked - force per-chunk objects; refused on a recurrent model, whose state cannot be\n"
         "            split into chunks (the cache would hit, restore a state from the wrong position\n"
         "            and still recompute the whole prompt)\n"
-        "  opaque  - force one whole-prefix object per finished prompt\n"
+        "  opaque  - v2 fallback: one whole-prefix object, position-exact but ~1 GB per turn\n"
+        "  tiered  - v3: attention chunks (long TTL) + recurrent window state (short TTL)\n"
         "  off     - never cache",
         [](common_params & params, const std::string & value) {
-            if (value != "auto" && value != "chunked" && value != "opaque" && value != "off") {
+            if (value != "auto" && value != "chunked" && value != "opaque" && value != "tiered" && value != "off") {
                 throw std::invalid_argument("invalid --kv-arch-policy: " + value);
             }
             params.kvo_arch_policy = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_ARCH_POLICY"));
+    add_opt(common_arg(
+        {"--kv-window-ttl"}, "N",
+        "seconds before a tiered recurrent/window state expires (default: 180)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--kv-window-ttl must be positive");
+            }
+            params.kvo_window_ttl = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_WINDOW_TTL"));
+    add_opt(common_arg(
+        {"--kv-replay-tokens"}, "N",
+        "tokens to replay when the tiered window state misses (default: 128, 0 = no replay)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-replay-tokens must be >= 0");
+            }
+            params.kvo_replay_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_REPLAY_TOKENS"));
     add_opt(common_arg(
         {"--metrics"},
         string_format("enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled"),

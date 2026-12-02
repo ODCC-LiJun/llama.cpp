@@ -189,12 +189,34 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
 }
 
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    mem_attn->state_write(io, seq_id, flags);
-    mem_recr->state_write(io, seq_id, flags);
+    // [KV-OFFLOAD v3] sub-cache selectors: write exactly one side when asked.
+    // Without either flag, keep the v2 behaviour (both caches, one blob).
+    const bool attn_only = flags & LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    const bool recr_only = flags & LLAMA_STATE_SEQ_FLAGS_RECR_ONLY;
+    if (!recr_only) {
+        mem_attn->state_write(io, seq_id, flags);
+    }
+    if (!attn_only) {
+        mem_recr->state_write(io, seq_id, flags);
+    }
 }
 
 void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const bool attn_only = flags & LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    const bool recr_only = flags & LLAMA_STATE_SEQ_FLAGS_RECR_ONLY;
+
+    if (recr_only) {
+        // window state only: never touch the attention cells that a tiered
+        // restore may have imported a moment earlier
+        mem_recr->state_read(io, seq_id, flags);
+        return;
+    }
+
     mem_attn->state_read(io, seq_id, flags);
+
+    if (attn_only) {
+        return;
+    }
 
     try {
         mem_recr->state_read(io, seq_id, flags);
