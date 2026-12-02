@@ -794,7 +794,8 @@ bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
 // v3 tiered PUT: per-object descriptor carries tier / TTL / ram_only so the node
 // can keep the minute-scale window state out of the persistent SSD pool.
 static bool store_tiered(const std::string & key, const std::vector<uint8_t> & blob,
-                         const chunk_meta & meta, const char * tier) {
+                         const chunk_meta & meta, const char * tier,
+                         int ttl_override = 0) {
     if (!g_cfg.enabled) {
         return false;
     }
@@ -812,7 +813,10 @@ static bool store_tiered(const std::string & key, const std::vector<uint8_t> & b
         {"arch",        g_cfg.arch},
     };
     if (window) {
-        m["ttl_seconds"] = g_cfg.window_ttl;
+        // Replay checkpoints outlive the short-lived final window state: they are
+        // the only way to rebuild a recurrent cell after a session gap. Default
+        // stays window_ttl (backward compatible); callers may extend it.
+        m["ttl_seconds"] = ttl_override > 0 ? ttl_override : g_cfg.window_ttl;
         m["ram_only"]    = g_cfg.window_ram_only;
     }
     httplib::Headers headers = {
@@ -862,8 +866,8 @@ bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
 }
 
 bool store_window(const std::string & key, const std::vector<uint8_t> & blob,
-                  const chunk_meta & meta) {
-    return store_tiered(key, blob, meta, "window");
+                  const chunk_meta & meta, int ttl_seconds) {
+    return store_tiered(key, blob, meta, "window", ttl_seconds);
 }
 
 void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,

@@ -146,7 +146,7 @@ bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
 
 // v3: store a window-state object with short TTL / RAM-only tier metadata.
 bool store_window(const std::string & key, const std::vector<uint8_t> & blob,
-                  const chunk_meta & meta = {});
+                  const chunk_meta & meta = {}, int ttl_seconds = 0);
 
 // enqueue a chunk for background upload (async_store = true) or store inline.
 // blobs are moved in; drops (queue full) are self-healing: the next export

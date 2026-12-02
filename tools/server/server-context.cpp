@@ -4051,6 +4051,55 @@ private:
         }
     }
 
+    // Bounded-replay snapshot: export the recurrent tail at a chunk boundary.
+    // Called from pre_decode BEFORE the batch crossing the boundary is decoded,
+    // so the tail state corresponds to exactly tokens [0, n_snap). The attention
+    // chunks for that same range are already exported by kvo_export_slot.
+    void kvo_export_window_snapshot(server_slot & slot, int n_snap) {
+        const int n = slot.prompt.n_tokens();
+        const int C = kvo::g_cfg.chunk_size;
+        // 快照位置必须落在 attention 块网格上，否则恢复时 recurrent cell 的
+        // 位置会与最后导入的 KV 块错位。非对齐的 batch 起点直接跳过。
+        if (n_snap <= 0 || n_snap > n || n_snap % C != 0) {
+            return;
+        }
+        std::vector<llama_token> ptoks((size_t) n_snap);
+        for (int i = 0; i < n_snap; i++) {
+            ptoks[i] = slot.prompt.tokens[i];
+        }
+        const std::string wkey = kvo::tiered_window_key(ptoks);
+        if (wkey.empty()) {
+            return;
+        }
+        // 不去重：同键 PUT 由服务端合并 meta，本次的长 TTL 会覆盖之前可能的
+        // 短 TTL 最终态。若先有长 TTL 快照、后到短 TTL 最终态，后者查重会跳过，
+        // 于是长 TTL 得以保留——两种顺序都偏向更安全的长寿命。
+        // seq_cp copies the recurrent tail regardless of range; at this point
+        // the slot tail is exactly the state after [0, n_snap).
+        slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, 0, n_snap);
+        std::vector<uint8_t> wblob;
+        const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "recr", wblob);
+        slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+        if (!ok || wblob.empty()) {
+            return;
+        }
+        kvo::chunk_meta meta;
+        meta.block = 0;
+        meta.pos0 = 0;
+        meta.pos1 = n_snap;
+        meta.n_tokens = n_snap;
+        // Checkpoints must survive a longer gap than the final window state,
+        // otherwise an expired window leaves nothing to replay from.
+        // int64 中间值 + clamp，避免 --kv-window-ttl 极大时 *4 溢出成负数。
+        const int64_t ckpt_ttl_i = std::min<int64_t>(
+            std::max<int64_t>(60, (int64_t) kvo::g_cfg.window_ttl * 4), 2147483647LL);
+        const int ckpt_ttl = (int) ckpt_ttl_i;
+        if (kvo::store_window(wkey, wblob, meta, ckpt_ttl)) {
+            SLT_INF(slot, "kv offload: tiered replay snapshot at %d tokens (%.1f MiB), ttl=%ds\n",
+                    n_snap, wblob.size() / (1024.0 * 1024.0), ckpt_ttl);
+        }
+    }
+
     // Opaque export: the whole finished prefix as ONE object.
     //
     // This is the recurrent-hybrid counterpart of kvo_export_slot. It costs one
@@ -5171,6 +5220,40 @@ private:
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                    }
+
+                    // KVOF v3.1 bounded replay: a hybrid recurrent cell is the
+                    // accumulator of the WHOLE prefix. It cannot be rebuilt from
+                    // an attention prefix + a few tail tokens (that would start
+                    // from the zero state). The only correct O(N) replay is to
+                    // snapshot the recurrent cell *while* prefill crosses the
+                    // tail mark. Here -- before this batch is decoded -- the tail
+                    // cell corresponds to exactly [0, n_tokens_start).
+                    //
+                    // Only ONE snapshot per prompt (at n_task-N, chunk-aligned):
+                    // it covers every token before the question branch, so a
+                    // question change still hits. Snapshotting every chunk grid
+                    // would cost O(L/C) x 60MB per prompt (8GB at 32K tokens),
+                    // which is exactly the unbounded growth a client must avoid.
+                    if (kvo::g_cfg.enabled && kvo::g_cfg.m == kvo::mode::tiered &&
+                            kvo::g_cfg.has_recurrent && kvo::g_cfg.replay_tokens > 0 &&
+                            n_tokens_start > 0) {
+                        const int C = kvo::g_cfg.chunk_size;
+                        const int n_task = slot.task->n_tokens();
+                        const int N = kvo::g_cfg.replay_tokens;
+                        // Align to the attention chunk grid so the recurrent cell
+                        // position matches the last imported attention chunk.
+                        const int64_t tail_mark = ((int64_t) n_task - N) / C * C;
+                        // 抓 batch 起点 <= tail_mark < batch 终点的那一次：此时
+                        // 解码前的 tail cell 正好停在 batch 起点。若 batch 起点
+                        // 不在 C 网格上则跳过（导出函数会再校验一次）。
+                        const int64_t batch_end = n_tokens_start + n_tokens_cur;
+                        // 单个条件覆盖两种情形：tail_mark 落在 batch 内部，或
+                        // 恰好等于 batch 起点（此时 tail_mark >= start 且 < end）。
+                        // 不要拆成两个 if——边界重合时会重复导出同一快照。
+                        if (tail_mark >= n_tokens_start && tail_mark < batch_end) {
+                            kvo_export_window_snapshot(slot, n_tokens_start);
+                        }
                     }
                 }
 
