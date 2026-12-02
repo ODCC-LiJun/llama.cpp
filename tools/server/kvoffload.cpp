@@ -640,8 +640,12 @@ bool lookup_longest(const std::vector<std::string> & keys, int & longest) {
 // have?", not "how long is the unbroken run from zero". Storage holds one object
 // per finished prompt, so the useful answer is the longest one present, and the
 // gap below it is expected rather than a sign of a broken pool.
-bool lookup_any(const std::vector<probe> & probes, int & best_tokens) {
+bool lookup_any(const std::vector<probe> & probes, int & best_tokens,
+                std::vector<int> * hits_out) {
     best_tokens = 0;
+    if (hits_out) {
+        hits_out->clear();
+    }
     if (!g_cfg.enabled || probes.empty()) {
         return false;
     }
@@ -666,6 +670,9 @@ bool lookup_any(const std::vector<probe> & probes, int & best_tokens) {
                 const int idx = h.get<int>();
                 if (idx >= 0 && idx < (int) probes.size()) {
                     best_tokens = std::max(best_tokens, probes[idx].n_tokens);
+                    if (hits_out) {
+                        hits_out->push_back(idx);
+                    }
                 }
             }
         } else {
@@ -673,6 +680,9 @@ bool lookup_any(const std::vector<probe> & probes, int & best_tokens) {
             const int longest = j.value("longest", 0);
             if (longest > 0 && longest <= (int) probes.size()) {
                 best_tokens = probes[longest - 1].n_tokens;
+                if (hits_out) {
+                    hits_out->push_back(longest - 1);
+                }
             }
         }
     } catch (...) {

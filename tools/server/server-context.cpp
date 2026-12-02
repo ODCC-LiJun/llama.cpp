@@ -3665,22 +3665,44 @@ private:
             toks[i] = input_tokens[i];
         }
 
-        // 1) window tier: largest prefix that has a recurrent state. This is the
-        //    hard bound -- a recurrent cell from position L cannot be used at any
-        //    other position.
+        // 1) window tier: prefix positions that have a recurrent state. A recurrent
+        //    cell from position L is valid at NO other position, and (critically)
+        //    llama_memory_recurrent::seq_cp copies the WHOLE tail ignoring p0/p1 --
+        //    so a window state can only be merged when its position is exactly on
+        //    the attention chunk grid. Pick the largest CHUNK-ALIGNED hit, not the
+        //    raw longest one: a final window state ending mid-chunk (e.g. 2052 of
+        //    2052 tokens, C=256) would leave the recurrent cell at 2052 but the
+        //    restored attention cells at 2048, silently producing wrong output.
         const auto wprobes = kvo::tiered_window_probes(toks);
-        int Lw = 0;
-        const bool window_ok = kvo::lookup_any(wprobes, Lw);
-        if (!window_ok || Lw == 0) {
-            if (kvo::g_cfg.has_recurrent) {
-                // A hybrid model cannot continue without the recurrent cell; the
-                // attention chunks alone would leave seq_pos_max collapsed.
+        int Lw = 0;                 // chosen (chunk-aligned) window position
+        int wi = -1;                // its probe index
+        std::vector<int> whits;
+        const bool window_ok = kvo::lookup_any(wprobes, /*best=*/Lw, &whits);
+        if (kvo::g_cfg.has_recurrent) {
+            if (!window_ok || whits.empty()) {
                 SLT_INF(slot, "%s", "kv offload: tiered window miss, recomputing");
                 return n_past_in;
             }
+            // choose the largest aligned probe among the hits
+            Lw = 0;
+            wi = -1;
+            for (int idx : whits) {
+                const int n = wprobes[idx].n_tokens;
+                if (n >= C && n % C == 0 && n > Lw) {
+                    Lw = n;
+                    wi = idx;
+                }
+            }
+            if (Lw == 0) {
+                SLT_INF(slot, "%s", "kv offload: tiered window hit is not chunk-aligned, recomputing");
+                return n_past_in;
+            }
+        } else {
             // Dense model: no recurrent sub-cache exists, so the window tier is
-            // only a position marker. Attention chunks can be restored on their own.
-            Lw = n_total;
+            // only a liveness marker. Attention chunks can be restored on their own.
+            if (!window_ok || Lw == 0) {
+                Lw = n_total;
+            }
         }
 
         // 2) attention tier: longest chunk run on the same prefix.
@@ -3691,42 +3713,49 @@ private:
         }
         int Lattn = La * C;
 
-        // Usable common position, aligned down to the chunk grid. The window
-        // state may cover more tokens than the chunks (opaque exports end at a
-        // prompt boundary), so take the min.
+        // Common position, aligned down to the chunk grid. The recurrent cell must
+        // end at EXACTLY the same position as the last imported attention chunk;
+        // therefore re-pick the window probe so its token count <= Lattn. Picking
+        // a window blob from Lw>Lattn would desync recr from attn (wrong output).
         int L = kvo::g_cfg.has_recurrent ? std::min(Lw, Lattn) : Lattn;
         L = (L / C) * C;
-        if (L <= n_past_in || L <= 0) {
+        if (kvo::g_cfg.has_recurrent && L > 0) {
+            wi = -1;
+            for (int idx : whits) {
+                const int n = wprobes[idx].n_tokens;
+                if (n >= C && n % C == 0 && n <= L) {
+                    if (wi < 0 || n > wprobes[wi].n_tokens) {
+                        wi = idx;
+                    }
+                }
+            }
+        }
+        if (L <= n_past_in || L <= 0 || (kvo::g_cfg.has_recurrent && wi < 0)) {
             return n_past_in;
         }
 
         SLT_INF(slot, "kv offload: tiered hit window=%d attn=%d -> restore %d tokens "
                 "(n_past_in = %d)\n", Lw, Lattn, L, n_past_in);
 
-        // 3) import the window (recurrent) state first. It is small (a few MB) and
-        //    RAM-resident, so this is cheap even when the attention chunks are cold.
-        //    A dense model has no recurrent sub-cache: the window object still
-        //    serves as a position marker but there is no state to import.
-        if (kvo::g_cfg.has_recurrent) {
-            // 窗口态是在 prompt 边界导出的，键落在 Lw-1（lookup 命中的探针），
-            // 不是 chunk 对齐后的 L-1——两者在 hybrid 上几乎总是不同，取错即 404。
-            const int wi = std::max(0, std::min(Lw, (int) wprobes.size()) - 1);
-            const std::string wkey = wprobes[wi].key;
-            std::vector<uint8_t> wblob;
-            if (!kvo::fetch_chunk(wkey, wblob) ||
-                !kvo::state_set(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "recr", wblob)) {
-                SLT_WRN(slot, "%s", "kv offload: window import failed, recomputing");
-                slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+        // 3) fetch the window (recurrent) state but DO NOT write it to the reserved
+        //    sequence yet. Writing it there first is the v3.1 bug: every
+        //    seq_cp(reserved->slot) copies the whole recurrent tail, and the
+        //    seq_rm(reserved) at the end of each loop iteration empties it, so the
+        //    SECOND chunk's copy clears the slot's recurrent cell. Instead we merge
+        //    attention chunks first (reserved carries attn only) and write the
+        //    recurrent state straight into the slot at the end with RECR_ONLY.
+        std::vector<uint8_t> wblob;
+        if (kvo::g_cfg.has_recurrent && wi >= 0) {
+            if (!kvo::fetch_chunk(wprobes[wi].key, wblob) || wblob.empty()) {
+                SLT_WRN(slot, "%s", "kv offload: window fetch failed, recomputing");
                 return n_past_in;
             }
         }
 
-        // 4) import attention chunks into the reserved sequence, then merge each
-        //    chunk into the slot. state_set(ATTN_ONLY) never touches the recurrent
-        //    sub-cache, so the window state imported above stays intact.
+        // 4) import attention chunks via the reserved sequence, merge each into
+        //    the slot. reserved holds attn only now; no recurrent tail to clobber.
         const int base = (n_past_in / C) * C;
         if (base >= L) {
-            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
             return n_past_in;
         }
         slot.mem.seq_rm(slot.id, base, -1);
@@ -3750,16 +3779,23 @@ private:
             return base;
         }
 
-        // 5) bounded replay: if the window state covers tokens beyond `restored`,
-        //    drop those attention cells and let the engine recompute only that
-        //    tail, so the recurrent cell ends up at the correct position.
-        const int replay_cap = kvo::g_cfg.replay_tokens;
-        if (replay_cap > 0 && Lw > restored && (Lw - restored) <= replay_cap) {
-            slot.mem.seq_rm(slot.id, restored, -1);
-            SLT_INF(slot, "kv offload: bounded replay %d tokens (%d..%d)\n",
-                    Lw - restored, restored, Lw);
-            // prompt bookkeeping is set below with `restored`; the engine will
-            // re-decode [restored, n_total) from this position.
+        // 5) write the recurrent state directly into the slot (RECR_ONLY), AFTER
+        //    all attention merges. Its position is `restored` (chunk-aligned and
+        //    equal to Lw), so attn and recr end at the same token -- no rollback
+        //    of the recurrent cell is needed (llama_memory_recurrent::seq_rm can
+        //    only roll back when n_rs_seq>0, which the server does not enable).
+        if (kvo::g_cfg.has_recurrent) {
+            const int wpos = wprobes[wi].n_tokens;
+            if (restored != wpos || wblob.empty() ||
+                !kvo::state_set(slot.ctx_tgt, slot.id, "recr", wblob)) {
+                // A hybrid slot without a matching recurrent cell cannot continue:
+                // seq_pos_max would collapse and the engine re-prefills anyway, but
+                // with a WRONG state. Drop everything and recompute from zero.
+                SLT_WRN(slot, "kv offload: window/attn position mismatch (%d vs %d), recomputing\n",
+                        wpos, restored);
+                slot.mem.seq_rm(slot.id, 0, -1);
+                return n_past_in;
+            }
         }
 
         llama_tokens pre(toks.begin(), toks.begin() + restored);

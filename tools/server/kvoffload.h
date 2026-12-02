@@ -138,7 +138,10 @@ std::string              tiered_window_key(const std::vector<llama_token> & toke
 bool lookup_longest(const std::vector<std::string> & keys, int & longest);
 
 // largest probe present, not necessarily at index 0 (opaque). best_tokens = 0 on miss.
-bool lookup_any(const std::vector<probe> & probes, int & best_tokens);
+// `hits` (optional) receives every matched probe index, so callers can pick a
+// chunk-aligned window position instead of blindly taking the longest one.
+bool lookup_any(const std::vector<probe> & probes, int & best_tokens,
+                std::vector<int> * hits = nullptr);
 
 bool fetch_chunk(const std::string & key, std::vector<uint8_t> & out);
 bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
