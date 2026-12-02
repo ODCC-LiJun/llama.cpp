@@ -3794,7 +3794,10 @@ private:
                 SLT_WRN(slot, "kv offload: window/attn position mismatch (%d vs %d), recomputing\n",
                         wpos, restored);
                 slot.mem.seq_rm(slot.id, 0, -1);
-                return n_past_in;
+                // Must return 0, NOT n_past_in: the sequence was just cleared, so
+                // the caller's `n_past > 0 && pos_min == -1` check would GGML_ABORT.
+                // Returning 0 makes the engine re-prefill the whole prompt from scratch.
+                return 0;
             }
         }
 
