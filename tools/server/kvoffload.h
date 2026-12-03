@@ -82,6 +82,12 @@ struct config {
     int                  replay_tokens = 128;  // bounded replay window on window miss
     bool                 window_ram_only = true; // keep window state off SSD
     bool                 has_recurrent = false;  // dense models have no window sub-cache
+
+    // KVOF v3.1.3：部分内存实现直接拒绝 seq_cp(p0, p1) 的局部范围拷贝
+    //（llama_memory_hybrid_idx、llama_kv_cache_dsv4）。这些架构上所有分块
+    // 导出/导入路径都会 GGML_ABORT，因此客户端退化为“不卸载”（全量重算），
+    // 而不是崩溃。
+    bool                 partial_seq_cp_safe = true;
 };
 
 extern config g_cfg;

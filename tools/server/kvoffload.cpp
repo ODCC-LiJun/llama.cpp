@@ -389,18 +389,55 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         arch = buf;
     }
 
+    // KVOF v3.1.3：分块/分层路径靠 seq_cp(reserved -> slot, i*C, (i+1)*C)
+    // 合并各块状态。下列内存实现直接拒绝局部范围：
+    //   - llama_memory_hybrid_idx::seq_cp   ("partial seq_cp is not supported")
+    //   - llama_kv_cache_dsv4::seq_cp       ("DSV4 only supports full sequence copies")
+    //   - llama_kv_cache_dsa -> llama_kv_cache::seq_cp 跨流局部拷贝
+    // 另外 state reader 是“替换”目标序列的（llama_kv_cache::state_read_meta
+    // 中的 seq_rm(dest, -1, -1)），因此也不能先把所有块塞进同一个临时序列
+    // 再一次性拷贝。唯一安全的行为是这些架构上完全放弃卸载。
+    // 架构名取自 src/llama-arch.cpp 中对应内存类型的条目。
+    static const char * kPartialSeqCpUnsafe[] = {
+        "glm5-next",   // llama_memory_hybrid_idx (DSA + KDA)
+        "qwen4exp",    // llama_memory_hybrid_idx (QSA indexer)
+        "glm-dsa",     // llama_kv_cache_dsa (MLA + indexer)
+        "deepseek32",  // llama_kv_cache_dsa
+        "deepseek4",   // llama_kv_cache_dsv4
+        "deepseek41",  // llama_kv_cache_dsv4
+        "dflash",      // DSpark stages use llama_kv_cache_dsv4 internals
+    };
+    g_cfg.partial_seq_cp_safe = true;
+    for (const char * bad : kPartialSeqCpUnsafe) {
+        if (arch == bad) {
+            g_cfg.partial_seq_cp_safe = false;
+            break;
+        }
+    }
+    if (!g_cfg.partial_seq_cp_safe) {
+        fprintf(stderr, "kv offload: arch '%s' has a KV cache that rejects partial "
+                "seq_cp ranges; export/restore disabled (full re-prefill), no crash\n",
+                arch.c_str());
+    }
+
     uint64_t file_size = 0;
     try {
         file_size = (uint64_t) std::filesystem::file_size(model_path);
     } catch (...) {}
 
+    // v3.1.3 fingerprint：补上不改变 n_layer/n_head_kv/embedding/vocab/rope/
+    // 文件大小、但会改变 KV 与窗口状态的架构特征：SWA 窗口、MTP/nextn 层数、
+    // recurrent 标志。版本标记把新 keyspace 与 v3.1.2 的存量隔离。
     const std::string fp_src = arch + "|" +
         std::to_string(llama_model_n_layer(model)) + "|" +
         std::to_string(llama_model_n_head_kv(model)) + "|" +
         std::to_string(llama_model_n_embd(model)) + "|" +
         std::to_string(llama_vocab_n_tokens(llama_model_get_vocab(model))) + "|" +
         std::to_string(llama_model_rope_freq_scale_train(model)) + "|" +
-        std::to_string(file_size) + "|" +
+        std::to_string(file_size) + "|kvof3f2|" +
+        std::to_string(llama_model_n_swa(model)) + "|" +
+        std::to_string(llama_model_n_layer_nextn(model)) + "|" +
+        (llama_model_is_recurrent(model) ? "1" : "0") + "|" +
         (xdtype ? std::string("kvof2-xdtype") : cache_type_k + "|" + cache_type_v) +
         // Opaque objects hold a different state layout (recurrent cells + full KV)
         // than chunked ones; a separate keyspace keeps the two pools from ever

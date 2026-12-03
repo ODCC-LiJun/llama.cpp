@@ -3801,6 +3801,16 @@ private:
             }
         }
 
+        // 两层缓存的最终位置校验：seq_pos_max 是 attention 与 recurrent
+        // 子缓存的最小值，因此即使各层账面一致，也能抓到缺失的尾部状态。
+        const int pos_max = (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
+        if (pos_max + 1 < restored) {
+            SLT_WRN(slot, "kv offload: tiered restore incomplete (pos_max = %d, want %d), "
+                    "recomputing\n", pos_max, restored - 1);
+            slot.mem.seq_rm(slot.id, 0, -1);
+            return 0;
+        }
+
         llama_tokens pre(toks.begin(), toks.begin() + restored);
         slot.prompt.clear();
         slot.prompt.tokens = server_tokens(pre, false);
@@ -3811,6 +3821,13 @@ private:
     // that covers positions [0, hit) of `input_tokens`. Returns the (possibly unchanged)
     // number of cached tokens. All positions in [0, returned) are backed by KV cells.
     int kvo_restore_prefix(server_slot & slot, const server_tokens & input_tokens, int n_past_in) {
+        // KVOF v3.1.3：所有恢复路径都依赖局部 seq_cp 合并。KV cache 对局部
+        // 拷贝有断言的架构绝不能进入这些路径。返回 0 触发干净的全量预填充：
+        // 调用方会从 p0 = 0 清空序列，并截断 slot.prompt.tokens。
+        if (!kvo::g_cfg.partial_seq_cp_safe) {
+            SLT_WRN(slot, "%s", "kv offload: arch rejects partial seq_cp, full re-prefill\n");
+            return 0;
+        }
         if (kvo::g_cfg.m == kvo::mode::opaque) {
             return kvo_restore_opaque(slot, input_tokens, n_past_in);
         }
@@ -3877,6 +3894,16 @@ private:
             return base;
         }
 
+        // P0-2：即使每块都导入成功，也必须覆盖到声称的最后位置；否则引擎
+        // 会用更早位置的缓存计算下一个 token，静默给出错误答案。
+        const int pos_max = (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
+        if (pos_max + 1 < restored) {
+            SLT_WRN(slot, "kv offload: chunked restore incomplete (pos_max = %d, want %d), "
+                    "recomputing\n", pos_max, restored - 1);
+            slot.mem.seq_rm(slot.id, 0, -1);
+            return 0;
+        }
+
         // For hybrid memory (llama_memory_hybrid) seq_pos_max() is the MIN over the
         // attention and recurrent sub-caches, and the recurrent state is a single cell
         // that sits at the END of the whole sequence. seq_cp() over a chunk range never
@@ -3900,6 +3927,9 @@ private:
     void kvo_export_slot(server_slot & slot) {
         if (!kvo::g_cfg.enabled || ctx_dft || slot.prompt.tokens.has_mtmd) {
             return;
+        }
+        if (!kvo::g_cfg.partial_seq_cp_safe) {
+            return; // 导出依赖局部 seq_cp，见 kvo_restore_prefix
         }
         if (kvo::g_cfg.m == kvo::mode::opaque) {
             kvo_export_opaque(slot);
@@ -3998,7 +4028,18 @@ private:
     //    at the exact token boundary, RAM-only with a minutes TTL. It makes a
     //    *continuing* conversation resume without a full prefill, without ever
     //    occupying SSD capacity.
+    //
+    // SWA 语义（已核对 llama-memory-hybrid-iswa.cpp 的 state_write/read）：
+    //   - hybrid-iswa（qwen35/qwen35moe 等，n_swa > 0 且有线性注意力层）：
+    //     mem_attn 承载全局/SWA KV，归 ATTN_ONLY；mem_recr 承载窗口尾部状态，
+    //     归 RECR_ONLY。所以 window tier 用 RECR_ONLY 标志是准确的。
+    //   - 纯 SWA（非 hybrid，n_swa > 0 但无 recurrent 层）：没有独立的
+    //     mem_recr，llama_kv_cache_iswa 会忽略 RECR_ONLY 位，故 window tier
+    //     直接跳过（has_recurrent == false），只保留逐块 attn 状态。
     void kvo_export_tiered(server_slot & slot) {
+        if (!kvo::g_cfg.partial_seq_cp_safe) {
+            return; // 两层导出都用局部 seq_cp，见 kvo_restore_prefix
+        }
         const int n = slot.prompt.n_tokens();
         const int C = kvo::g_cfg.chunk_size;
         if (n < C) {
@@ -4095,6 +4136,9 @@ private:
     // so the tail state corresponds to exactly tokens [0, n_snap). The attention
     // chunks for that same range are already exported by kvo_export_slot.
     void kvo_export_window_snapshot(server_slot & slot, int n_snap) {
+        if (!kvo::g_cfg.partial_seq_cp_safe) {
+            return; // 快照导出用局部 seq_cp，见 kvo_restore_prefix
+        }
         const int n = slot.prompt.n_tokens();
         const int C = kvo::g_cfg.chunk_size;
         // 快照位置必须落在 attention 块网格上，否则恢复时 recurrent cell 的
@@ -4148,6 +4192,9 @@ private:
     // chunk-boundary snapshot would have to be taken *while* prefill crosses the
     // boundary, which the engine cannot do without splitting prefill at n_batch = C.
     void kvo_export_opaque(server_slot & slot) {
+        if (!kvo::g_cfg.partial_seq_cp_safe) {
+            return; // opaque 导出同样使用局部 seq_cp，见 kvo_restore_prefix
+        }
         const int n = slot.prompt.n_tokens();
         // below one chunk there is nothing worth storing: the object would be as
         // large as a re-prefill and only reusable by an exactly identical prompt.
