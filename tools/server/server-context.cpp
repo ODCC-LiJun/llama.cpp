@@ -1493,7 +1493,8 @@ private:
                           ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
                           params_base.kvo_xdtype,
                           llama_kv_cache_rot_k(ctx_tgt), llama_kv_cache_rot_v(ctx_tgt),
-                          llama_memory_has_recurrent(ctx_tgt), params_base.kvo_arch_policy)) {
+                          llama_memory_has_recurrent(ctx_tgt), params_base.swa_full,
+                          params_base.kvo_arch_policy)) {
                 kvo::g_cfg.async_store = params_base.kvo_async_store;
                 kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
                 kvo::g_cfg.fetch_workers = params_base.kvo_fetch_workers;

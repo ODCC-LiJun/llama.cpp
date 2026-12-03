@@ -288,7 +288,7 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
           const llama_model * model, const std::string & model_path,
           const std::string & cache_type_k, const std::string & cache_type_v,
           bool xdtype, uint32_t n_rot_k, uint32_t n_rot_v,
-          bool has_recurrent, const std::string & policy) {
+          bool has_recurrent, bool swa_full, const std::string & policy) {
     if (url.empty()) {
         return false;
     }
@@ -435,7 +435,11 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         std::to_string(llama_vocab_n_tokens(llama_model_get_vocab(model))) + "|" +
         std::to_string(llama_model_rope_freq_scale_train(model)) + "|" +
         std::to_string(file_size) + "|kvof3f2|" +
-        std::to_string(llama_model_n_swa(model)) + "|" +
+        // --swa-full 把 SWA 子缓存容量改成全量，server 侧有效 n_swa 为 0
+        //（server-context.cpp 的 n_swa = swa_full ? 0 : model_n_swa）。
+        // 必须用同一个有效值参与 fp：否则同一模型带/不带该开关会生成相同
+        // key，但 KV 布局不同，跨命中会读到错误状态。n_swa=0 的模型 fp 不变。
+        std::to_string(swa_full ? 0 : llama_model_n_swa(model)) + "|" +
         std::to_string(llama_model_n_layer_nextn(model)) + "|" +
         (llama_model_is_recurrent(model) ? "1" : "0") + "|" +
         (xdtype ? std::string("kvof2-xdtype") : cache_type_k + "|" + cache_type_v) +
