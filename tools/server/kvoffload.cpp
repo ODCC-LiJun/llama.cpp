@@ -333,6 +333,24 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         m = (policy == "opaque") ? mode::opaque : mode::chunked;
     }
 
+    // 纯 recurrent 架构（Mamba / RWKV：llm_arch_is_recurrent 为 true）使用
+    // llama_memory_recurrent。核实结果：llama_memory_has_recurrent() 只对
+    // hybrid / hybrid-iswa 返回 true，所以这些模型会落到 chunked/tiered 路径，
+    // 而 llama_memory_recurrent::seq_cp 会忽略 p0/p1 整段复制尾部 —— 逐块
+    // seq_cp 会静默写入错误状态（不崩）。opaque 路径的整段复制语义恰好匹配，
+    // 因此强制走 opaque；显式 chunked 则拒绝，而不是把它们加进
+    // partial_seq_cp_safe 黑名单（那会连安全的 opaque 一起禁掉）。
+    if (llama_model_is_recurrent(model)) {
+        if (policy == "chunked") {
+            fprintf(stderr, "%s: KV offload disabled: pure recurrent model cannot "
+                    "use --kv-arch-policy chunked (seq_cp ignores the chunk range); "
+                    "use opaque/tiered/auto instead\n", __func__);
+            fflush(stderr);
+            return false;
+        }
+        m = mode::opaque;
+    }
+
     g_cfg.url         = url;
     g_cfg.m           = m;
     g_cfg.chunk_size  = chunk_size > 0 ? chunk_size : 256;
