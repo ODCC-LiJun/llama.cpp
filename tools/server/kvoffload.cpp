@@ -293,6 +293,38 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         return false;
     }
 
+    // KVOF v3.1.3：分块/分层路径靠 seq_cp(reserved -> slot, i*C, (i+1)*C)
+    // 合并各块状态。下列内存实现直接拒绝局部范围：
+    //   - llama_memory_hybrid_idx::seq_cp   ("partial seq_cp is not supported")
+    //   - llama_kv_cache_dsv4::seq_cp       ("DSV4 only supports full sequence copies")
+    //   - llama_kv_cache_dsa -> llama_kv_cache::seq_cp 跨流局部拷贝
+    // 另外 state reader 是“替换”目标序列的（llama_kv_cache::state_read_meta
+    // 中的 seq_rm(dest, -1, -1)），因此也不能先把所有块塞进同一个临时序列
+    // 再一次性拷贝。
+    // 架构名取自 src/llama-arch.cpp 中对应内存类型的条目。
+    // KVOF v3.1.4：这些架构升级为 opaque_direct（整序列 state blob 直取/直写，
+    // 全程不碰 seq_cp），auto/opaque 策略下不再全量重算；显式 chunked/tiered
+    // 仍然拒绝（二者本质上都需要局部 seq_cp）。
+    static const char * kPartialSeqCpUnsafe[] = {
+        "glm5-next",   // llama_memory_hybrid_idx (DSA + KDA)
+        "qwen4exp",    // llama_memory_hybrid_idx (QSA indexer)
+        "glm-dsa",     // llama_kv_cache_dsa (MLA + indexer)
+        "deepseek32",  // llama_kv_cache_dsa
+        "deepseek4",   // llama_kv_cache_dsv4
+        "deepseek41",  // llama_kv_cache_dsv4
+        "dflash",      // DSpark stages use llama_kv_cache_dsv4 internals
+    };
+    char arch_buf[256] = "unknown";
+    llama_model_meta_val_str(model, "general.architecture", arch_buf, sizeof(arch_buf));
+    const std::string arch_early = arch_buf;
+    bool partial_unsafe = false;
+    for (const char * bad : kPartialSeqCpUnsafe) {
+        if (arch_early == bad) {
+            partial_unsafe = true;
+            break;
+        }
+    }
+
     // Architecture policy. Four classes of answer:
     //
     //   paged attention (dense / SWA / compressed-sparse) -> chunked, as before.
@@ -314,7 +346,25 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         fflush(stderr);
         return false;
     }
-    if (policy == "tiered") {
+    if (partial_unsafe) {
+        // Memory rejects partial seq_cp: the only viable path is the direct
+        // opaque whole-prefix object. An explicit chunked/tiered request cannot
+        // be honoured (both need per-range seq_cp merges) - refuse instead of
+        // silently degrading to full re-prefill.
+        if (policy == "chunked" || policy == "tiered") {
+            fprintf(stderr, "%s: KV offload disabled: arch '%s' rejects partial seq_cp "
+                    "and --kv-arch-policy %s needs per-range seq_cp merges -- use "
+                    "auto/opaque (direct whole-prefix objects)\n",
+                    __func__, arch_early.c_str(), policy.c_str());
+            fflush(stderr);
+            return false;
+        }
+        m = mode::opaque;
+        g_cfg.opaque_direct = true;
+        fprintf(stderr, "kv offload: arch '%s' rejects partial seq_cp; using direct "
+                "opaque whole-prefix export/restore (state_get/state_set only, "
+                "no seq_cp)\n", arch_early.c_str());
+    } else if (policy == "tiered") {
         // Explicit override works for both hybrid and dense models; a dense model
         // simply has no window tier and behaves like chunked.
         m = mode::tiered;
@@ -401,42 +451,13 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         return false;
     }
 
-    char buf[256];
-    std::string arch = "unknown";
-    if (llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf)) > 0) {
-        arch = buf;
-    }
+    // 架构名已在 init 开头读取（arch_early，policy 解析需要它）；这里直接复用。
+    const std::string arch = arch_early;
 
-    // KVOF v3.1.3：分块/分层路径靠 seq_cp(reserved -> slot, i*C, (i+1)*C)
-    // 合并各块状态。下列内存实现直接拒绝局部范围：
-    //   - llama_memory_hybrid_idx::seq_cp   ("partial seq_cp is not supported")
-    //   - llama_kv_cache_dsv4::seq_cp       ("DSV4 only supports full sequence copies")
-    //   - llama_kv_cache_dsa -> llama_kv_cache::seq_cp 跨流局部拷贝
-    // 另外 state reader 是“替换”目标序列的（llama_kv_cache::state_read_meta
-    // 中的 seq_rm(dest, -1, -1)），因此也不能先把所有块塞进同一个临时序列
-    // 再一次性拷贝。唯一安全的行为是这些架构上完全放弃卸载。
-    // 架构名取自 src/llama-arch.cpp 中对应内存类型的条目。
-    static const char * kPartialSeqCpUnsafe[] = {
-        "glm5-next",   // llama_memory_hybrid_idx (DSA + KDA)
-        "qwen4exp",    // llama_memory_hybrid_idx (QSA indexer)
-        "glm-dsa",     // llama_kv_cache_dsa (MLA + indexer)
-        "deepseek32",  // llama_kv_cache_dsa
-        "deepseek4",   // llama_kv_cache_dsv4
-        "deepseek41",  // llama_kv_cache_dsv4
-        "dflash",      // DSpark stages use llama_kv_cache_dsv4 internals
-    };
-    g_cfg.partial_seq_cp_safe = true;
-    for (const char * bad : kPartialSeqCpUnsafe) {
-        if (arch == bad) {
-            g_cfg.partial_seq_cp_safe = false;
-            break;
-        }
-    }
-    if (!g_cfg.partial_seq_cp_safe) {
-        fprintf(stderr, "kv offload: arch '%s' has a KV cache that rejects partial "
-                "seq_cp ranges; export/restore disabled (full re-prefill), no crash\n",
-                arch.c_str());
-    }
+    // KVOF v3.1.3/v3.1.4：名单检测已提前到 policy 解析之前（见上方
+    // kPartialSeqCpUnsafe）。unsafe 且 policy 为 auto/opaque 的架构走
+    // opaque_direct（m 已设为 opaque）；显式 chunked/tiered 已被拒绝。
+    g_cfg.partial_seq_cp_safe = !partial_unsafe;
 
     uint64_t file_size = 0;
     try {
@@ -838,9 +859,16 @@ bool state_get(llama_context * ctx, llama_seq_id seq, const char * kind,
     if (!ctx) {
         return false;
     }
-    const llama_state_seq_flags flags =
-        (strcmp(kind, "recr") == 0) ? LLAMA_STATE_SEQ_FLAGS_RECR_ONLY
-                                    : LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    // "whole" = flags 0: every sub-cache of the memory implementation travels
+    // together (attention KV + recurrent cells + indexers). This is the only
+    // kind the opaque_direct path may use: it never needs to be sliced, so it
+    // never touches seq_cp and is safe on partial-seq_cp-rejecting memories.
+    llama_state_seq_flags flags = 0;
+    if (strcmp(kind, "recr") == 0) {
+        flags = LLAMA_STATE_SEQ_FLAGS_RECR_ONLY;
+    } else if (strcmp(kind, "whole") != 0) {
+        flags = LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    }
     const size_t sz = llama_state_seq_get_size_ext(ctx, seq, flags);
     if (sz == 0) {
         return false;
@@ -854,9 +882,12 @@ bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
     if (!ctx || blob.empty()) {
         return false;
     }
-    const llama_state_seq_flags flags =
-        (strcmp(kind, "recr") == 0) ? LLAMA_STATE_SEQ_FLAGS_RECR_ONLY
-                                    : LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    llama_state_seq_flags flags = 0;
+    if (strcmp(kind, "recr") == 0) {
+        flags = LLAMA_STATE_SEQ_FLAGS_RECR_ONLY;
+    } else if (strcmp(kind, "whole") != 0) {
+        flags = LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
+    }
     return llama_state_seq_set_data_ext(ctx, blob.data(), blob.size(), seq, flags) == blob.size();
 }
 

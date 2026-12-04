@@ -3608,28 +3608,44 @@ private:
             return n_past_in;
         }
 
-        // Same two-step dance as the chunked path: state read clears the destination
-        // sequence first, so it lands on the reserved sequence and is merged after.
-        if (llama_state_seq_set_data(slot.ctx_tgt, blob.data(), blob.size(), kvo::g_cfg.reserved_seq) == 0) {
-            SLT_WRN(slot, "%s", "kv offload: opaque state read failed, recomputing");
-            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
-            return n_past_in;
-        }
+        if (kvo::g_cfg.opaque_direct) {
+            // KVOF v3.1.4：整序列 blob 直写 slot 序列。state reader 的 replace
+            // 语义（导入前 seq_rm(dest, -1, -1)）恰好就是整序列恢复所需的行为：
+            // 不经过 reserved、不经过 seq_cp，对拒绝局部范围拷贝的内存
+            //（DSA / DSV4 / hybrid-idx）安全。写失败时序列已被 reader 清空，
+            // 必须返回 0 而不是 n_past_in——否则调用方的
+            // `n_past > 0 && pos_min == -1` 检查会 GGML_ABORT。
+            if (!kvo::state_set(slot.ctx_tgt, slot.id, "whole", blob)) {
+                SLT_WRN(slot, "%s", "kv offload: opaque direct state write failed, recomputing");
+                slot.mem.seq_rm(slot.id, 0, -1);
+                return 0;
+            }
+        } else {
+            // Same two-step dance as the chunked path: state read clears the destination
+            // sequence first, so it lands on the reserved sequence and is merged after.
+            if (llama_state_seq_set_data(slot.ctx_tgt, blob.data(), blob.size(), kvo::g_cfg.reserved_seq) == 0) {
+                SLT_WRN(slot, "%s", "kv offload: opaque state read failed, recomputing");
+                slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+                return n_past_in;
+            }
 
-        // the blob describes absolute positions [0, L): replace the slot's sequence
-        slot.mem.seq_rm(slot.id, 0, -1);
-        slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, 0, L);
-        slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+            // the blob describes absolute positions [0, L): replace the slot's sequence
+            slot.mem.seq_rm(slot.id, 0, -1);
+            slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, 0, L);
+            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+        }
 
         // For hybrid memory seq_pos_max is min(attention_max, recurrent_max). A short
         // value means the recurrent cell did not travel with the blob, and continuing
         // would compute against a state from the wrong position -- worse than a miss.
+        // Must return 0, NOT n_past_in: the sequence was just replaced/cleared, and
+        // the caller's `n_past > 0 && pos_min == -1` check would GGML_ABORT.
         const int pos_max = (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
         if (pos_max + 1 < L) {
             SLT_WRN(slot, "kv offload: opaque restore incomplete (pos_max = %d, want %d), recomputing\n",
                     pos_max, L - 1);
             slot.mem.seq_rm(slot.id, 0, -1);
-            return n_past_in;
+            return 0;
         }
 
         llama_tokens pre(toks.begin(), toks.begin() + L);
@@ -3826,7 +3842,9 @@ private:
         // KVOF v3.1.3：所有恢复路径都依赖局部 seq_cp 合并。KV cache 对局部
         // 拷贝有断言的架构绝不能进入这些路径。返回 0 触发干净的全量预填充：
         // 调用方会从 p0 = 0 清空序列，并截断 slot.prompt.tokens。
-        if (!kvo::g_cfg.partial_seq_cp_safe) {
+        // KVOF v3.1.4：opaque_direct 架构走 kvo_restore_opaque 的直写分支
+        //（整序列 state blob，无 seq_cp），仍然安全。
+        if (!kvo::g_cfg.partial_seq_cp_safe && !kvo::g_cfg.opaque_direct) {
             SLT_WRN(slot, "%s", "kv offload: arch rejects partial seq_cp, full re-prefill\n");
             return 0;
         }
@@ -3928,6 +3946,13 @@ private:
     // are not yet on the storage node. Called once when a request finishes.
     void kvo_export_slot(server_slot & slot) {
         if (!kvo::g_cfg.enabled || ctx_dft || slot.prompt.tokens.has_mtmd) {
+            return;
+        }
+        // KVOF v3.1.4：opaque_direct 架构的导出在生成首个 batch 的 pre_decode
+        // 完成（kvo_export_opaque_direct）——那是 slot 序列恰好只含 [0, n_prompt)
+        // 的唯一时点。生成结束后 slot 序列已带上生成 token，而剥离它们必须
+        // 经过局部 seq_cp（被这些内存拒绝），所以这里绝不能再跑。
+        if (kvo::g_cfg.opaque_direct) {
             return;
         }
         if (!kvo::g_cfg.partial_seq_cp_safe) {
@@ -4247,6 +4272,66 @@ private:
             const bool stored = kvo::store_chunk(key, buf, meta);
             SLT_INF(slot, "kv offload: exported 1 opaque object (%d tokens, %.1f MiB) in %.1f ms (sync, %s)\n",
                     n, sz / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                    stored ? "ok" : "failed");
+        }
+    }
+
+    // KVOF v3.1.4 direct opaque export（拒绝局部 seq_cp 的内存专用）。
+    //
+    // 触发点在生成首个 batch 的 decode 之前（n_tokens_start == n_task）：此刻
+    // slot 序列恰好覆盖 [0, n_prompt)——prompt 已全部 prefill，而生成 token
+    // 尚未写入。因此 state_get(slot.id, flags = 0) 直接序列化完整 prompt 态，
+    // 既不需要 reserved 序列，也不需要任何 seq_cp——这正是它在
+    // DSA / DSV4 / hybrid-idx 内存上安全的全部原因。
+    // 非 direct 的 opaque 导出（kvo_export_opaque）只能在生成结束后进行：
+    // 那时 slot 序列已带上生成 token，剥离它们必须经过局部 seq_cp。
+    void kvo_export_opaque_direct(server_slot & slot) {
+        const int n = slot.prompt.n_tokens();
+        // below one chunk there is nothing worth storing: the object would be as
+        // large as a re-prefill and only reusable by an exactly identical prompt.
+        if (n < kvo::g_cfg.chunk_size) {
+            return;
+        }
+
+        std::vector<llama_token> toks((size_t) n);
+        for (int i = 0; i < n; i++) {
+            toks[i] = slot.prompt.tokens[i];
+        }
+
+        const std::string key = kvo::whole_key(toks);
+        if (key.empty()) {
+            return;
+        }
+
+        std::vector<std::string> probe_one{key};
+        int have = 0;
+        if (kvo::lookup_longest(probe_one, have) && have == 1) {
+            return; // this exact prefix is already on the node
+        }
+
+        const int64_t t_start = ggml_time_us();
+        std::vector<uint8_t> blob;
+        if (!kvo::state_get(slot.ctx_tgt, slot.id, "whole", blob) || blob.empty()) {
+            SLT_WRN(slot, "kv offload: opaque direct export failed at %d tokens\n", n);
+            return;
+        }
+        const size_t nbytes = blob.size();
+
+        kvo::chunk_meta meta;
+        meta.block    = 0;          // not a chunk: one object covers the whole prefix
+        meta.pos0     = 0;
+        meta.pos1     = n;
+        meta.n_tokens = n;
+
+        if (kvo::g_cfg.async_store) {
+            kvo::store_chunk_async(key, std::move(blob), meta);
+            SLT_INF(slot, "kv offload: serialized 1 opaque object (%d tokens, %.1f MiB) in %.1f ms, "
+                    "upload queued async\n",
+                    n, nbytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+        } else {
+            const bool stored = kvo::store_chunk(key, blob, meta);
+            SLT_INF(slot, "kv offload: exported 1 opaque object (%d tokens, %.1f MiB) in %.1f ms (sync, %s)\n",
+                    n, nbytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
                     stored ? "ok" : "failed");
         }
     }
@@ -5399,6 +5484,16 @@ private:
                                     "boundary will still be snapshotted\n",
                                     n_tokens_start, n_task, b_min, b0, C);
                         }
+                    }
+
+                    // KVOF v3.1.4 direct opaque export trigger. The batch starting at
+                    // exactly n_task is the first generated token's batch: right now
+                    // the slot sequence covers [0, n_prompt) and nothing else, so
+                    // state_get(slot.id) serialises the whole prompt state without
+                    // any seq_cp. See kvo_export_opaque_direct for the rationale.
+                    if (kvo::g_cfg.enabled && kvo::g_cfg.opaque_direct &&
+                            n_tokens_start == slot.task->n_tokens() && !has_mtmd) {
+                        kvo_export_opaque_direct(slot);
                     }
                 }
 

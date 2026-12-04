@@ -93,6 +93,13 @@ struct config {
     // 导出/导入路径都会 GGML_ABORT，因此客户端退化为“不卸载”（全量重算），
     // 而不是崩溃。
     bool                 partial_seq_cp_safe = true;
+
+    // KVOF v3.1.4 direct opaque：partial_seq_cp_safe == false 的架构不再只能
+    // 全量重算。整序列 blob 的 state_get/state_set（flags = 0）不经过任何
+    // seq_cp：导出挂在生成首个 batch 的 pre_decode（此刻 slot 序列恰好覆盖
+    // [0, n_prompt)，无生成 token），恢复直接写 slot 序列（state reader 的
+    // replace 语义恰好匹配整序列 blob）。对 DSA/DSV4/hybrid-idx 全部安全。
+    bool                 opaque_direct = false;
 };
 
 extern config g_cfg;
