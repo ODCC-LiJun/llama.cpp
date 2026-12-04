@@ -1500,6 +1500,7 @@ private:
                 kvo::g_cfg.fetch_workers = params_base.kvo_fetch_workers;
                 kvo::g_cfg.window_ttl    = params_base.kvo_window_ttl;
                 kvo::g_cfg.replay_tokens = params_base.kvo_replay_tokens;
+                kvo::g_cfg.snapshots     = params_base.kvo_snapshots;
             }
         }
 
@@ -3666,70 +3667,53 @@ private:
             toks[i] = input_tokens[i];
         }
 
-        // 1) window tier: prefix positions that have a recurrent state. A recurrent
-        //    cell from position L is valid at NO other position, and (critically)
-        //    llama_memory_recurrent::seq_cp copies the WHOLE tail ignoring p0/p1 --
-        //    so a window state can only be merged when its position is exactly on
-        //    the attention chunk grid. Pick the largest CHUNK-ALIGNED hit, not the
-        //    raw longest one: a final window state ending mid-chunk (e.g. 2052 of
-        //    2052 tokens, C=256) would leave the recurrent cell at 2052 but the
-        //    restored attention cells at 2048, silently producing wrong output.
-        const auto wprobes = kvo::tiered_window_probes(toks);
-        int Lw = 0;                 // chosen (chunk-aligned) window position
-        int wi = -1;                // its probe index
-        std::vector<int> whits;
-        const bool window_ok = kvo::lookup_any(wprobes, /*best=*/Lw, &whits);
-        if (kvo::g_cfg.has_recurrent) {
-            if (!window_ok || whits.empty()) {
-                SLT_INF(slot, "%s", "kv offload: tiered window miss, recomputing");
-                return n_past_in;
-            }
-            // choose the largest aligned probe among the hits
-            Lw = 0;
-            wi = -1;
-            for (int idx : whits) {
-                const int n = wprobes[idx].n_tokens;
-                if (n >= C && n % C == 0 && n > Lw) {
-                    Lw = n;
-                    wi = idx;
-                }
-            }
-            if (Lw == 0) {
-                SLT_INF(slot, "%s", "kv offload: tiered window hit is not chunk-aligned, recomputing");
-                return n_past_in;
-            }
-        } else {
-            // Dense model: no recurrent sub-cache exists, so the window tier is
-            // only a liveness marker. Attention chunks can be restored on their own.
-            if (!window_ok || Lw == 0) {
-                Lw = n_total;
-            }
-        }
-
-        // 2) attention tier: longest chunk run on the same prefix.
+        // 1) attention tier FIRST: the longest unbroken chunk run is the
+        //    authoritative hit. Chunk keys hash the shared token prefix, so
+        //    Lattn never depends on the prompt tail.
         const auto akeys = kvo::tiered_attn_keys(toks, C);
         int La = 0;
         if (!kvo::lookup_longest(akeys, La)) {
             La = 0;
         }
-        int Lattn = La * C;
+        const int Lattn = La * C;
 
-        // Common position, aligned down to the chunk grid. The recurrent cell must
-        // end at EXACTLY the same position as the last imported attention chunk;
-        // therefore re-pick the window probe so its token count <= Lattn. Picking
-        // a window blob from Lw>Lattn would desync recr from attn (wrong output).
-        int L = kvo::g_cfg.has_recurrent ? std::min(Lw, Lattn) : Lattn;
-        L = (L / C) * C;
-        if (kvo::g_cfg.has_recurrent && L > 0) {
-            wi = -1;
+        // 2) window tier (hybrid only). INVARIANT: a window snapshot key's probe
+        //    set contains only tokens [0, boundary) - never the prompt tail. An
+        //    aligned probe hit at b <= Lattn therefore matches a snapshot keyed
+        //    by the SAME shared prefix, regardless of what follows the book.
+        //    Pick the LARGEST chunk-aligned hit at or below the attention hit and
+        //    restore EXACTLY to it (restored must equal the window position, the
+        //    recurrent cell cannot be advanced or rewound to an arbitrary L).
+        //    Snapshots exist at the last K boundaries of past prompts
+        //    (--kv-snapshots), so at least one usually lands <= Lattn; the gap
+        //    between the snapshot and the prompt end is closed by the engine's
+        //    normal (bounded) prefill replay.
+        std::vector<kvo::probe> wprobes;
+        int Lw = 0;                 // chosen (chunk-aligned) window position
+        int wi = -1;                // its probe index
+        int L = 0;                  // final restore position
+        if (!kvo::g_cfg.has_recurrent) {
+            // Dense model: no recurrent sub-cache exists, so attention chunks
+            // can be restored on their own.
+            L = Lattn;
+            Lw = Lattn;
+        } else {
+            wprobes = kvo::tiered_window_probes(toks);
+            int best = 0;
+            std::vector<int> whits;
+            kvo::lookup_any(wprobes, best, &whits);
             for (int idx : whits) {
                 const int n = wprobes[idx].n_tokens;
-                if (n >= C && n % C == 0 && n <= L) {
-                    if (wi < 0 || n > wprobes[wi].n_tokens) {
-                        wi = idx;
-                    }
+                if (n >= C && n % C == 0 && n <= Lattn && n > Lw) {
+                    Lw = n;
+                    wi = idx;
                 }
             }
+            if (Lw == 0) {
+                SLT_INF(slot, "kv offload: tiered window miss (attn=%d), recomputing", Lattn);
+                return n_past_in;
+            }
+            L = Lw;
         }
         if (L <= n_past_in || L <= 0 || (kvo::g_cfg.has_recurrent && wi < 0)) {
             return n_past_in;
@@ -3737,6 +3721,11 @@ private:
 
         SLT_INF(slot, "kv offload: tiered hit window=%d attn=%d -> restore %d tokens "
                 "(n_past_in = %d)\n", Lw, Lattn, L, n_past_in);
+
+        if (kvo::swa_debug()) {
+            SLT_INF(slot, "kvo-swa-debug: tiered L=%d Lw=%d Lattn=%d base=%d n_total=%d C=%d has_recr=%d\n",
+                    L, Lw, Lattn, (n_past_in / C) * C, n_total, C, (int) kvo::g_cfg.has_recurrent);
+        }
 
         // 3) fetch the window (recurrent) state but DO NOT write it to the reserved
         //    sequence yet. Writing it there first is the v3.1 bug: every
@@ -3773,6 +3762,9 @@ private:
             slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, i * C, (i + 1) * C);
             slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
             restored = (i + 1) * C;
+            if (kvo::swa_debug()) {
+                SLT_INF(slot, "kvo-swa-debug: chunk %d imported (%zu bytes)\n", i, ablob.size());
+            }
         }
         slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
 
@@ -3781,10 +3773,12 @@ private:
         }
 
         // 5) write the recurrent state directly into the slot (RECR_ONLY), AFTER
-        //    all attention merges. Its position is `restored` (chunk-aligned and
-        //    equal to Lw), so attn and recr end at the same token -- no rollback
-        //    of the recurrent cell is needed (llama_memory_recurrent::seq_rm can
-        //    only roll back when n_rs_seq>0, which the server does not enable).
+        //    all attention merges. Since step 2 restores exactly to the window
+        //    position, attn and recr end at the same token and no recurrent
+        //    rollback is needed here. The check below stays as a safety net:
+        //    with --rs-snapshots > 0 a small mismatch could in principle be
+        //    rolled back via seq_rm, but a hybrid slot without a matching
+        //    recurrent cell cannot continue at all.
         if (kvo::g_cfg.has_recurrent) {
             const int wpos = wprobes[wi].n_tokens;
             if (restored != wpos || wblob.empty() ||
@@ -3815,6 +3809,13 @@ private:
         llama_tokens pre(toks.begin(), toks.begin() + restored);
         slot.prompt.clear();
         slot.prompt.tokens = server_tokens(pre, false);
+
+        if (kvo::swa_debug()) {
+            SLT_INF(slot, "kvo-swa-debug: tiered done restored=%d mem pos_min=%d pos_max=%d\n",
+                    restored,
+                    (int) llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id),
+                    (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id));
+        }
         return restored;
     }
 
@@ -4923,6 +4924,13 @@ private:
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+
+                                if (kvo::swa_debug()) {
+                                    SLT_WRN(slot, "kvo-swa-debug: gate pos_min=%d pos_min_thold=%d n_past=%d pos_next=%d n_swa=%d swa_full=%d\n",
+                                            (int) pos_min, (int) pos_min_thold, n_past, (int) pos_next,
+                                            n_swa, (int) params_base.swa_full);
+                                }
+
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
                                     GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
@@ -5182,6 +5190,25 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // KVOF v3.1.4 replay-snapshot window (0/inactive when disabled):
+                    // the last K chunk boundaries of the prompt. The fill loop below
+                    // stops on each of them so the NEXT batch starts exactly on a
+                    // boundary; the pre-decode hook then finds an aligned batch start
+                    // and exports a replay snapshot whose tail cell covers [0, b).
+                    // Without this, checkpoint/user-message splits land the batch
+                    // starts off-grid and no snapshot can ever be exported.
+                    const bool kvo_snap_active = kvo::g_cfg.enabled && kvo::g_cfg.m == kvo::mode::tiered &&
+                        kvo::g_cfg.has_recurrent && kvo::g_cfg.replay_tokens > 0 &&
+                        kvo::g_cfg.snapshots > 0;
+                    int kvo_snap_b0   = 0;
+                    int kvo_snap_bmin = 0;
+                    if (kvo_snap_active) {
+                        const int n_task_total = slot.task->n_tokens();
+                        kvo_snap_b0   = (n_task_total / kvo::g_cfg.chunk_size) * kvo::g_cfg.chunk_size;
+                        kvo_snap_bmin = std::max(kvo::g_cfg.chunk_size,
+                                kvo_snap_b0 - (kvo::g_cfg.snapshots - 1) * kvo::g_cfg.chunk_size);
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -5206,6 +5233,18 @@ private:
                         if (alora_scale > 0 && slot.prompt.n_tokens() == slot.alora_invocation_start - 1) {
                             SLT_DBG(slot, "stop prompt batch filling at (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
                             break;
+                        }
+
+                        // KVOF v3.1.4: stop filling on a replay-snapshot boundary so
+                        // the next batch starts aligned (np is the position of the
+                        // token about to be added, i.e. the next batch's first token).
+                        // The batch-size guard prevents breaking on an EMPTY batch
+                        // when the current batch already starts on a boundary.
+                        if (kvo_snap_active && batch.size() > n_tokens_prev) {
+                            const int np = (int) slot.prompt.n_tokens();
+                            if (np % kvo::g_cfg.chunk_size == 0 && np >= kvo_snap_bmin && np <= kvo_snap_b0) {
+                                break;
+                            }
                         }
 
                         // embedding requires all tokens in the batch to be output;
@@ -5317,28 +5356,33 @@ private:
                     // tail mark. Here -- before this batch is decoded -- the tail
                     // cell corresponds to exactly [0, n_tokens_start).
                     //
-                    // Only ONE snapshot per prompt (at n_task-N, chunk-aligned):
-                    // it covers every token before the question branch, so a
-                    // question change still hits. Snapshotting every chunk grid
-                    // would cost O(L/C) x 60MB per prompt (8GB at 32K tokens),
-                    // which is exactly the unbounded growth a client must avoid.
+                    // KVOF v3.1.4 multi-candidate snapshots: export one snapshot
+                    // at EVERY chunk-aligned batch start inside the last K chunk
+                    // boundaries of the prompt (--kv-snapshots, default 4). Each
+                    // key covers only [0, boundary): the prompt tail (the question)
+                    // is never hashed in, so a later request sharing the prefix but
+                    // with a different tail still finds one of these snapshots at
+                    // or below its attention hit and replays only the gap.
+                    // A single tail-mark snapshot misses whenever the next prompt's
+                    // attention run stops before that boundary (the tail straddles
+                    // the last chunk grid), which forced a full re-prefill.
+                    //
+                    // Batch starts are the only points where the tail cell is known
+                    // to stop exactly on a boundary. When n_batch is a multiple of
+                    // C every batch start inside the window qualifies; otherwise
+                    // fewer snapshots are produced (best effort, cost is bounded).
                     if (kvo::g_cfg.enabled && kvo::g_cfg.m == kvo::mode::tiered &&
                             kvo::g_cfg.has_recurrent && kvo::g_cfg.replay_tokens > 0 &&
-                            n_tokens_start > 0) {
+                            kvo::g_cfg.snapshots > 0 && n_tokens_start > 0) {
                         const int C = kvo::g_cfg.chunk_size;
                         const int n_task = slot.task->n_tokens();
-                        const int N = kvo::g_cfg.replay_tokens;
-                        // Align to the attention chunk grid so the recurrent cell
-                        // position matches the last imported attention chunk.
-                        const int64_t tail_mark = ((int64_t) n_task - N) / C * C;
-                        // 抓 batch 起点 <= tail_mark < batch 终点的那一次：此时
-                        // 解码前的 tail cell 正好停在 batch 起点。若 batch 起点
-                        // 不在 C 网格上则跳过（导出函数会再校验一次）。
-                        const int64_t batch_end = n_tokens_start + n_tokens_cur;
-                        // 单个条件覆盖两种情形：tail_mark 落在 batch 内部，或
-                        // 恰好等于 batch 起点（此时 tail_mark >= start 且 < end）。
-                        // 不要拆成两个 if——边界重合时会重复导出同一快照。
-                        if (tail_mark >= n_tokens_start && tail_mark < batch_end) {
+                        const int K = kvo::g_cfg.snapshots;
+                        // newest chunk boundary at or below the prompt end
+                        const int b0 = (n_task / C) * C;
+                        // oldest boundary worth a snapshot
+                        const int b_min = std::max(C, b0 - (K - 1) * C);
+                        if (n_tokens_start % C == 0 &&
+                                n_tokens_start >= b_min && n_tokens_start <= b0) {
                             kvo_export_window_snapshot(slot, n_tokens_start);
                         }
                     }

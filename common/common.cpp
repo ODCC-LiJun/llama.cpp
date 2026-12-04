@@ -1741,7 +1741,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
-    cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    // recurrent rollback snapshots: explicit opt-in wins over the speculative
+    // decoders' requirement; both are clamped to 0 by the context for archs
+    // that do not implement per-token recurrent snapshots
+    cparams.n_rs_seq          = std::max<uint32_t>(params.n_rs_seq, params.speculative.need_n_rs_seq());
+    // the rollback snapshots require the trailing (n_rs_seq + 1) tokens of each
+    // sequence to stay inside one ubatch, so the batch sizes must be able to
+    // hold that margin (see llama_batch_allocr::split_equal)
+    if (cparams.n_rs_seq > 0) {
+        cparams.n_batch  = std::max(cparams.n_batch,  cparams.n_rs_seq + 1);
+        cparams.n_ubatch = std::max(cparams.n_ubatch, cparams.n_rs_seq + 1);
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;

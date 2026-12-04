@@ -2579,6 +2579,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_PARALLEL}));
     add_opt(common_arg(
+        {"--rs-snapshots"}, "N",
+        string_format(
+            "number of per-sequence recurrent-state snapshots kept for bounded rollback\n"
+            "(Mamba/GDN/KDA-class hybrid models only, 0 = disabled, default: %d). Raises\n"
+            "n_batch/n_ubatch to N+1 when enabled", params.n_rs_seq
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--rs-snapshots must be >= 0");
+            }
+            params.n_rs_seq = (uint32_t) value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cb", "--cont-batching"},
         {"-nocb", "--no-cont-batching"},
         string_format("whether to enable continuous batching (a.k.a dynamic batching) (default: %s)", params.cont_batching ? "enabled" : "disabled"),
@@ -3719,6 +3733,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kvo_replay_tokens = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_REPLAY_TOKENS"));
+    add_opt(common_arg(
+        {"--kv-snapshots"}, "N",
+        string_format("tiered mode: export a recurrent window snapshot at each of the last N\n"
+                      "chunk boundaries of the prompt (default: %d, 0 = only the single tail-mark\n"
+                      "snapshot). Snapshot keys cover [0, boundary) only, so a later request with\n"
+                      "the same prefix but a different prompt tail still restores from one of them",
+                      params.kvo_snapshots),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 64) {
+                throw std::invalid_argument("--kv-snapshots must be in [0, 64]");
+            }
+            params.kvo_snapshots = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_SNAPSHOTS"));
     add_opt(common_arg(
         {"--metrics"},
         string_format("enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled"),

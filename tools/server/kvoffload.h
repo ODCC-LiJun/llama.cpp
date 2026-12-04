@@ -80,6 +80,11 @@ struct config {
     // v3 tiered mode (DeepSeek-V4.1 style state separation)
     int                  window_ttl   = 180;   // seconds; recurrent/SWA window state
     int                  replay_tokens = 128;  // bounded replay window on window miss
+    // v3.1.4: snapshots at the last K chunk boundaries of a prompt (all RAM-only,
+    // short TTL). Every snapshot key covers [0, boundary) only - the prompt tail
+    // is never part of the key - so a same-prefix prompt with a different tail
+    // still finds a usable snapshot at or below its attention hit position.
+    int                  snapshots    = 4;
     bool                 window_ram_only = true; // keep window state off SSD
     bool                 has_recurrent = false;  // dense models have no window sub-cache
 
@@ -91,6 +96,16 @@ struct config {
 };
 
 extern config g_cfg;
+
+// SWA restore diagnosis: when KVOF_SWA_DEBUG != 0, print per-chunk SWA coverage
+// at export, per-chunk restored ranges and the post-restore window state
+inline bool swa_debug() {
+    static const bool v = [] {
+        const char * e = getenv("KVOF_SWA_DEBUG");
+        return e && atoi(e) != 0;
+    }();
+    return v;
+}
 
 // compute fingerprint + validate url; url empty = disabled.
 // cache_type_k/v names are part of the fingerprint: blobs contain raw KV tensor

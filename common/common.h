@@ -465,6 +465,7 @@ struct common_params {
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
+    uint32_t n_rs_seq             =     0; // recurrent-state snapshots per seq for rollback (0 = disabled)
     int32_t grp_attn_n            =     1; // group-attention factor
     int32_t grp_attn_w            =   512; // group-attention width
     int32_t n_print               =    -1; // print token count every n tokens (-1 = disabled)
@@ -654,6 +655,7 @@ struct common_params {
     std::string kvo_arch_policy = "auto"; // v3: auto | chunked | opaque | tiered | off
     int32_t     kvo_window_ttl = 180;     // v3: seconds, recurrent/SWA window state TTL
     int32_t     kvo_replay_tokens = 128;  // v3: bounded replay window on window miss
+    int32_t     kvo_snapshots = 4;        // v3.1.4: tail snapshots at the last K chunk boundaries
 
     // llama-connect params
     bool        server_connect      = false;
