@@ -4286,6 +4286,9 @@ private:
     // 非 direct 的 opaque 导出（kvo_export_opaque）只能在生成结束后进行：
     // 那时 slot 序列已带上生成 token，剥离它们必须经过局部 seq_cp。
     void kvo_export_opaque_direct(server_slot & slot) {
+        if (slot.prompt.tokens.has_mtmd) {
+            return; // multimodal chunks are not representable in the text hash
+        }
         const int n = slot.prompt.n_tokens();
         // below one chunk there is nothing worth storing: the object would be as
         // large as a re-prefill and only reusable by an exactly identical prompt.
@@ -5486,15 +5489,10 @@ private:
                         }
                     }
 
-                    // KVOF v3.1.4 direct opaque export trigger. The batch starting at
-                    // exactly n_task is the first generated token's batch: right now
-                    // the slot sequence covers [0, n_prompt) and nothing else, so
-                    // state_get(slot.id) serialises the whole prompt state without
-                    // any seq_cp. See kvo_export_opaque_direct for the rationale.
-                    if (kvo::g_cfg.enabled && kvo::g_cfg.opaque_direct &&
-                            n_tokens_start == slot.task->n_tokens() && !has_mtmd) {
-                        kvo_export_opaque_direct(slot);
-                    }
+                    // KVOF v3.1.4 direct opaque export: the trigger moved to
+                    // post_decode's DONE_PROMPT branch (see kvo_export_opaque_direct)
+                    // - the batch-assembly callback never runs after the last
+                    // prompt batch has been decoded, so this was a dead branch.
                 }
 
                 if (!slot_batched) {
@@ -5761,6 +5759,18 @@ private:
                 }
 
                 GGML_ASSERT(slot.task->need_sampling());
+
+                // KVOF v3.1.4 direct opaque export: the prompt has been fully
+                // decoded here - the slot sequence covers exactly [0, n_prompt)
+                // and no generated token exists yet (the first generated token
+                // enters the KV cache only with the NEXT batch). This is the
+                // only point where state_get(slot.id) serialises the whole
+                // prompt state without any seq_cp. Batch assembly never runs
+                // again once DONE_PROMPT is set, so the trigger cannot live
+                // there.
+                if (kvo::g_cfg.enabled && kvo::g_cfg.opaque_direct) {
+                    kvo_export_opaque_direct(slot);
+                }
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
