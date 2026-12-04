@@ -106,6 +106,9 @@ struct config {
     // baseline 完全一致（alive 集合 + idx↔pos 映射），因此 SWA 模型的 attn
     // chunk 只允许在 prompt 边界导出（kvo_export_tiered_attn_chunks）。
     int                  n_swa_model  = 0;
+    // 本进程的 SWA 缓存几何指纹串（与 fp_src 里的 swageom 相同）。
+    // restore miss 时随 INF 日志输出，便于跨进程比对两侧几何。
+    std::string          swa_geom;
 };
 
 extern config g_cfg;

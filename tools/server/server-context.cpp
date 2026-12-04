@@ -3705,6 +3705,15 @@ private:
             La = 0;
         }
         const int Lattn = La * C;
+        if (Lattn == 0 && kvo::g_cfg.n_swa_model > 0) {
+            // KVOF v3.1.5 SWA layout：SWA 模型的 miss 最常见原因是导出/恢复
+            // 两侧缓存几何不一致（swageom 参与 fp，不一致的快照 key 必然不
+            // 存在）。把本地几何打出来，与导出侧服务器的 fp_src 行比对即可
+            // 定位错配——避免"几何错位 -> 布局漂移"静默发生。
+            SLT_INF(slot, "kv offload: tiered attn miss (swa model), local swa geometry: %s "
+                    "(compare with the exporting server's fp_src line)\n",
+                    kvo::g_cfg.swa_geom.c_str());
+        }
 
         // 2) window tier (hybrid only). INVARIANT: a window snapshot key's probe
         //    set contains only tokens [0, boundary) - never the prompt tail. An

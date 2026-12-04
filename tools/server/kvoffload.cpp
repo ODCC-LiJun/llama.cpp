@@ -523,6 +523,7 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     g_cfg.n_rot_k      = n_rot_k;
     g_cfg.n_rot_v      = n_rot_v;
     g_cfg.n_swa_model  = (int) llama_model_n_swa(model);
+    g_cfg.swa_geom     = swa_geom;
 
     fprintf(stdout, "%s: kv offload enabled, mode = %s, group = %s, url = %s, chunk = %d tokens, "
             "reserved_seq = %d, cache_type = %s/%s, n_rot = %u/%u, compress = %s, fp = %s%s\n",

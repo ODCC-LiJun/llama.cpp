@@ -130,6 +130,19 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.kv_unified = true;
         }
 
+        // KVOF v3.1.5: --swa-full requires a unified KV cache. The tiered
+        // chunked/tiered export paths copy slot -> scratch with a partial-range
+        // seq_cp; on a non-unified (per-stream) cache the SWA sub-cache is
+        // larger than the exported range, so llama_kv_cache::seq_cp classifies
+        // the copy as non-full and GGML_ASSERTs ("seq_cp() is only supported
+        // for full KV buffers") mid-request. kv_unified keeps the copy on the
+        // metadata-only same-stream path, which is always safe.
+        if (params.swa_full && !params.kv_unified) {
+            SRV_WRN("%s", "--swa-full requires --kv-unified (partial seq_cp is not supported "
+                          "on per-stream caches); forcing kv_unified = true\n");
+            params.kv_unified = true;
+        }
+
         if (!params.kvo_offload_url.empty()) {
             // KV offload needs one extra sequence id for range export/import.
             //
