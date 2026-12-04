@@ -1488,13 +1488,26 @@ private:
 
         // KV cache offload: init client with a fingerprint of the loaded model
         if (!params_base.kvo_offload_url.empty()) {
+            // KVOF v3.1.5 SWA layout：缓存几何指纹。size_swa/size_base 由这四项
+            // 唯一决定（给定模型），导出/恢复两侧几何不一致时 fp 失配 -> miss ->
+            // 全量重 prefill。n_parallel 此处已是 server.cpp 调整之后的值。
+            // unified 缓存不 bump：scratch seq 直接用 n_parallel（所有 seq 共享
+            // 一个 stream，不占 slot）；非 unified 保留 +1 bump（scratch 需要
+            // 独立 stream），此时 scratch = n_parallel - 1（最后一个 slot）。
+            const std::string kvo_swa_geom =
+                std::to_string(params_base.n_parallel) + "|" +
+                std::to_string(params_base.n_ubatch) + "|" +
+                (params_base.kv_unified ? "u" : "s") + "|" +
+                std::to_string(params_base.n_ctx);
+            const int kvo_reserved_seq = params_base.kv_unified
+                ? params_base.n_parallel : params_base.n_parallel - 1;
             if (kvo::init(params_base.kvo_offload_url, params_base.kvo_chunk_size,
-                          params_base.n_parallel - 1, model_tgt, params_base.model.path,
+                          kvo_reserved_seq, model_tgt, params_base.model.path,
                           ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
                           params_base.kvo_xdtype,
                           llama_kv_cache_rot_k(ctx_tgt), llama_kv_cache_rot_v(ctx_tgt),
                           llama_memory_has_recurrent(ctx_tgt), params_base.swa_full,
-                          params_base.kvo_arch_policy)) {
+                          params_base.kvo_arch_policy, kvo_swa_geom)) {
                 kvo::g_cfg.async_store = params_base.kvo_async_store;
                 kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
                 kvo::g_cfg.fetch_workers = params_base.kvo_fetch_workers;
@@ -4057,16 +4070,18 @@ private:
     //    occupying SSD capacity.
     //
     // SWA 语义（已核对 llama-memory-hybrid-iswa.cpp 的 state_write/read）：
-    //   - hybrid-iswa（qwen35/qwen35moe 等，n_swa > 0 且有线性注意力层）：
-    //     mem_attn 承载全局/SWA KV，归 ATTN_ONLY；mem_recr 承载窗口尾部状态，
-    //     归 RECR_ONLY。所以 window tier 用 RECR_ONLY 标志是准确的。
-    //   - 纯 SWA（非 hybrid，n_swa > 0 但无 recurrent 层）：没有独立的
-    //     mem_recr，llama_kv_cache_iswa 会忽略 RECR_ONLY 位，故 window tier
-    //     直接跳过（has_recurrent == false），只保留逐块 attn 状态。
-    void kvo_export_tiered(server_slot & slot) {
-        if (!kvo::g_cfg.partial_seq_cp_safe) {
-            return; // 两层导出都用局部 seq_cp，见 kvo_restore_prefix
-        }
+    // KVOF v3.1.5：attn chunk 导出（tiered 模式）。对 SWA 模型，本函数只允许
+    // 在 prompt 边界调用（见 post_decode 的 DONE_PROMPT 分支）：此刻 swa ring
+    // 的 alive 集合 = [n_prompt+1-size_swa, n_prompt]，与 baseline 跑完同样
+    // prompt 时的 alive 集合逐 cell 一致（含 idx↔pos 映射），restore 后无论
+    // 命中多少个 chunk，尾部增量 prefill 都会把布局补齐成 baseline 的形状，
+    // 后续 generation 逐 bit 一致。
+    // 释放时（生成结束）导出对 SWA 模型是禁止的：ring 已被生成 token 推进，
+    // 各 chunk 携带的 alive 起点取决于本次生成长度 L_total，restore 侧无法
+    // 复现该布局——这正是 SWA restore 输出漂移的根因。
+    // dense 模型（n_swa_model == 0）没有 ring purge，任何时点导出的布局都是
+    // identity，释放时导出照旧（保持旧行为与存量 store 兼容）。
+    void kvo_export_tiered_attn_chunks(server_slot & slot) {
         const int n = slot.prompt.n_tokens();
         const int C = kvo::g_cfg.chunk_size;
         if (n < C) {
@@ -4077,6 +4092,9 @@ private:
         // to this answer and would be a different key on the next request.
         const int n_prompt = slot.task ? slot.task->n_tokens() : n;
         const int n_key    = (n_prompt / C) * C;  // complete chunks only
+        if (n_key < C) {
+            return;
+        }
         std::vector<llama_token> toks((size_t) n_key);
         for (int i = 0; i < n_key; i++) {
             toks[i] = slot.prompt.tokens[i];
@@ -4088,34 +4106,58 @@ private:
         if (!kvo::lookup_longest(akeys, have)) {
             have = 0;
         }
-        if (have < (int) akeys.size()) {
-            const int64_t t0 = ggml_time_us();
-            size_t bytes = 0;
-            int stored = 0;
-            for (int i = have; i < (int) akeys.size(); i++) {
-                slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, i * C, (i + 1) * C);
-                std::vector<uint8_t> blob;
-                const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "attn", blob);
-                slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
-                if (!ok) {
-                    SLT_WRN(slot, "kv offload: tiered attn export failed at chunk %d\n", i);
-                    break;
-                }
-                kvo::chunk_meta meta;
-                meta.block = C;
-                meta.pos0 = i * C;
-                meta.pos1 = (i + 1) * C;
-                meta.n_tokens = C;
-                if (!kvo::store_chunk(akeys[i], blob, meta)) {
-                    break;
-                }
-                bytes += blob.size();
-                stored++;
+        if (have >= (int) akeys.size()) {
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        size_t bytes = 0;
+        int stored = 0;
+        for (int i = have; i < (int) akeys.size(); i++) {
+            slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, i * C, (i + 1) * C);
+            std::vector<uint8_t> blob;
+            const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "attn", blob);
+            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+            if (!ok) {
+                SLT_WRN(slot, "kv offload: tiered attn export failed at chunk %d\n", i);
+                break;
             }
-            if (stored > 0) {
-                SLT_INF(slot, "kv offload: tiered exported %d attn chunks (%.1f MiB) in %.1f ms\n",
-                        stored, bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0);
+            kvo::chunk_meta meta;
+            meta.block = C;
+            meta.pos0 = i * C;
+            meta.pos1 = (i + 1) * C;
+            meta.n_tokens = C;
+            if (!kvo::store_chunk(akeys[i], blob, meta)) {
+                break;
             }
+            bytes += blob.size();
+            stored++;
+        }
+        if (stored > 0) {
+            SLT_INF(slot, "kv offload: tiered exported %d attn chunks (%.1f MiB) in %.1f ms\n",
+                    stored, bytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1000.0);
+        }
+    }
+
+    //   - hybrid-iswa（qwen35/qwen35moe 等，n_swa > 0 且有线性注意力层）：
+    //     mem_attn 承载全局/SWA KV，归 ATTN_ONLY；mem_recr 承载窗口尾部状态，
+    //     归 RECR_ONLY。所以 window tier 用 RECR_ONLY 标志是准确的。
+    //   - 纯 SWA（非 hybrid，n_swa > 0 但无 recurrent 层）：没有独立的
+    //     mem_recr，llama_kv_cache_iswa 会忽略 RECR_ONLY 位，故 window tier
+    //     直接跳过（has_recurrent == false），只保留逐块 attn 状态。
+    void kvo_export_tiered(server_slot & slot) {
+        if (!kvo::g_cfg.partial_seq_cp_safe) {
+            return; // 两层导出都用局部 seq_cp，见 kvo_restore_prefix
+        }
+        const int n = slot.prompt.n_tokens();
+
+        // KVOF v3.1.5：SWA 模型禁止释放时 attn 导出（布局漂移根因，见
+        // kvo_export_tiered_attn_chunks 注释）；chunk 已由 prompt 边界导出。
+        if (kvo::g_cfg.n_swa_model > 0) {
+            if (kvo::swa_debug()) {
+                SLT_INF(slot, "%s", "kvo-swa-debug: release-time attn export skipped (SWA layout guard)\n");
+            }
+        } else {
+            kvo_export_tiered_attn_chunks(slot);
         }
 
         // --- recurrent window state (short TTL, RAM only) ---
@@ -4125,6 +4167,8 @@ private:
         // the next request only sends the prompt. Export exactly at the prompt
         // boundary, using the original task tokens, so the key matches what the
         // next turn will probe.
+        const int C       = kvo::g_cfg.chunk_size;
+        const int n_prompt = slot.task ? slot.task->n_tokens() : n;
         if (kvo::g_cfg.has_recurrent && n_prompt >= C && n_prompt <= n) {
             std::vector<llama_token> ptoks((size_t) n_prompt);
             for (int i = 0; i < n_prompt; i++) {
@@ -5770,6 +5814,23 @@ private:
                 // there.
                 if (kvo::g_cfg.enabled && kvo::g_cfg.opaque_direct) {
                     kvo_export_opaque_direct(slot);
+                }
+
+                // KVOF v3.1.5 SWA layout：prompt 边界 attn chunk 导出。
+                // 此刻 slot 序列恰好覆盖 [0, n_prompt)，无生成 token，swa ring
+                // 的 alive 集合（[n_prompt+1-size_swa, n_prompt)）与 baseline
+                // 跑完同一 prompt 时的 alive 集合逐 cell 相同。SWA 模型的
+                // restore 输出逐字一致性要求两侧 alive 布局 bit 级一致
+                // （alive 集合 + idx↔pos 映射），只有这个时点能保证；释放时
+                // 导出的布局取决于生成长度，restore 侧无法复现（根因，见
+                // kvo_export_tiered_attn_chunks 注释）。chunk 覆盖不全时，
+                // 尾部增量 prefill 会把布局补齐成 baseline 的形状。
+                if (kvo::g_cfg.enabled && kvo::g_cfg.m == kvo::mode::tiered &&
+                        kvo::g_cfg.n_swa_model > 0) {
+                    if (kvo::swa_debug()) {
+                        SLT_INF(slot, "%s", "kvo-swa-debug: prompt-boundary attn export\n");
+                    }
+                    kvo_export_tiered_attn_chunks(slot);
                 }
 
                 // prompt evaluated for next-token prediction

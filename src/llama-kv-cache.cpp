@@ -18,6 +18,16 @@ static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
 
+// KVOF SWA restore diagnosis: per-call state_write/state_read coverage logging,
+// gated by the KVOF_SWA_DEBUG environment variable (0/absent = off)
+static bool kv_cache_swa_debug() {
+    static const bool v = [] {
+        const char * e = getenv("KVOF_SWA_DEBUG");
+        return e && atoi(e) != 0;
+    }();
+    return v;
+}
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -2106,6 +2116,24 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
         GGML_ASSERT(cell_count == cell_count_check);
 
+        if (kv_cache_swa_debug()) {
+            llama_pos pmin = -1;
+            llama_pos pmax = -1;
+            for (const auto & range : cr.data) {
+                for (uint32_t i = range.first; i < range.second; ++i) {
+                    const llama_pos p = cells.pos_get(i);
+                    if (pmin == -1 || p < pmin) {
+                        pmin = p;
+                    }
+                    if (pmax == -1 || p > pmax) {
+                        pmax = p;
+                    }
+                }
+            }
+            LLAMA_LOG_WARN("kvo-swa-debug: state_write seq=%d swa_type=%d n_swa=%u size=%u cells=%u pos=[%d..%d]\n",
+                    seq_id, (int) swa_type, n_swa, (uint32_t) cells.size(), cell_count, pmin, pmax);
+        }
+
         io.write(&cell_count, sizeof(cell_count));
 
         // skip empty streams
@@ -2190,6 +2218,23 @@ const slot_info_vec_t *   sinfos_in) {
             throw std::runtime_error("failed to restore kv cache");
         }
 
+        if (kv_cache_swa_debug()) {
+            auto & cells_dbg = v_cells[strm];
+            llama_pos pmin = -1;
+            llama_pos pmax = -1;
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                const llama_pos p = cells_dbg.pos_get(sinfo.idxs[0][i]);
+                if (pmin == -1 || p < pmin) {
+                    pmin = p;
+                }
+                if (pmax == -1 || p > pmax) {
+                    pmax = p;
+                }
+            }
+            LLAMA_LOG_WARN("kvo-swa-debug: state_read seq=%d swa_type=%d n_swa=%u size=%u cells=%u pos=[%d..%d] head=%u\n",
+                    seq_id, (int) swa_type, n_swa, (uint32_t) cells_dbg.size(), cell_count, pmin, pmax, v_heads[strm]);
+        }
+
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }
@@ -2203,7 +2248,16 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
         for (uint32_t i = range.first; i < range.second; ++i) {
             std::vector<llama_seq_id> seq_ids;
 
-            for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+            // KVOF v3.1.5: enumerate the full seq-id width of the cell bitset
+            // (bitset<LLAMA_MAX_SEQ>), not n_seq_max. The kv-offload client uses
+            // a scratch sequence id == n_parallel (no reserved slot) under
+            // kv_unified to keep the SWA cache geometry identical to a server
+            // without offload; that id is >= n_seq_max but the cells do carry
+            // its bit. Enumerating up to n_seq_max would serialize such cells
+            // with n_seq_id == 0, and the reader rejects them ("invalid
+            // seq_id-agnostic kv cell"). For every other path the extra ids are
+            // always clear, so the output is unchanged.
+            for (llama_seq_id cur = 0; cur < (int) LLAMA_MAX_SEQ; ++cur) {
                 if (cur == seq_id || seq_id == -1) {
                     if (cells.seq_has(i, cur)) {
                         seq_ids.push_back(cur);

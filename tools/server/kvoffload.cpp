@@ -288,7 +288,8 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
           const llama_model * model, const std::string & model_path,
           const std::string & cache_type_k, const std::string & cache_type_v,
           bool xdtype, uint32_t n_rot_k, uint32_t n_rot_v,
-          bool has_recurrent, bool swa_full, const std::string & policy) {
+          bool has_recurrent, bool swa_full, const std::string & policy,
+          const std::string & swa_geom) {
     if (url.empty()) {
         return false;
     }
@@ -467,13 +468,17 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     // v3.1.3 fingerprint：补上不改变 n_layer/n_head_kv/embedding/vocab/rope/
     // 文件大小、但会改变 KV 与窗口状态的架构特征：SWA 窗口、MTP/nextn 层数、
     // recurrent 标志。版本标记把新 keyspace 与 v3.1.2 的存量隔离。
+    // KVOF v3.1.5：版本标记升到 kvof3f3（SWA 模型的 fp 语义变化，见下），
+    // 同时把 v3.1.4 及更早的 SWA chunk 从 keyspace 隔离——它们的 alive 布局
+    // 取决于导出时的生成长度（释放时导出），restore 侧复现不了，属于已知
+    // 漂移源，绝不能命中。
     const std::string fp_src = arch + "|" +
         std::to_string(llama_model_n_layer(model)) + "|" +
         std::to_string(llama_model_n_head_kv(model)) + "|" +
         std::to_string(llama_model_n_embd(model)) + "|" +
         std::to_string(llama_vocab_n_tokens(llama_model_get_vocab(model))) + "|" +
         std::to_string(llama_model_rope_freq_scale_train(model)) + "|" +
-        std::to_string(file_size) + "|kvof3f2|" +
+        std::to_string(file_size) + "|kvof3f3|" +
         // --swa-full 把 SWA 子缓存容量改成全量，server 侧有效 n_swa 为 0
         //（server-context.cpp 的 n_swa = swa_full ? 0 : model_n_swa）。
         // 必须用同一个有效值参与 fp：否则同一模型带/不带该开关会生成相同
@@ -482,6 +487,15 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         std::to_string(llama_model_n_layer_nextn(model)) + "|" +
         (llama_model_is_recurrent(model) ? "1" : "0") + "|" +
         (xdtype ? std::string("kvof2-xdtype") : cache_type_k + "|" + cache_type_v) +
+        // KVOF v3.1.5 SWA layout：SWA（含 swa-full）模型的 alive 布局由缓存
+        // 几何决定（size_swa / size_base 依赖 n_parallel、n_ubatch、unified、
+        // n_ctx）。restore 侧几何不一致时 alive 布局必然错位，而错位会让
+        // attention 的 FP 累加顺序相对 baseline 改变，在低概率分歧位产生
+        // 贪婪解码漂移（temperature=0 输出逐字不一致）。把几何纳入 fp：
+        // 不一致 -> key 不同 -> miss -> 全量重 prefill，正确性兜底。
+        // dense 模型无 SWA 子缓存、无 ring purge，alive 布局恒等，fp 不变，
+        // 存量 dense store 全部保持有效。
+        (llama_model_n_swa(model) > 0 ? "|swageom:" + swa_geom : "") +
         // Opaque objects hold a different state layout (recurrent cells + full KV)
         // than chunked ones; a separate keyspace keeps the two pools from ever
         // being mistaken for each other. Chunked keeps the v1 string verbatim so
@@ -508,6 +522,7 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     g_cfg.cache_type_v = cache_type_v;
     g_cfg.n_rot_k      = n_rot_k;
     g_cfg.n_rot_v      = n_rot_v;
+    g_cfg.n_swa_model  = (int) llama_model_n_swa(model);
 
     fprintf(stdout, "%s: kv offload enabled, mode = %s, group = %s, url = %s, chunk = %d tokens, "
             "reserved_seq = %d, cache_type = %s/%s, n_rot = %u/%u, compress = %s, fp = %s%s\n",

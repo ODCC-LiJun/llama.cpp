@@ -100,6 +100,12 @@ struct config {
     // [0, n_prompt)，无生成 token），恢复直接写 slot 序列（state reader 的
     // replace 语义恰好匹配整序列 blob）。对 DSA/DSV4/hybrid-idx 全部安全。
     bool                 opaque_direct = false;
+
+    // KVOF v3.1.5 SWA layout: 模型原始 n_swa（> 0 表示存在 SWA 子缓存，与
+    // swa_full 无关）。SWA 模型的输出逐字一致性要求 restore 侧 alive 布局与
+    // baseline 完全一致（alive 集合 + idx↔pos 映射），因此 SWA 模型的 attn
+    // chunk 只允许在 prompt 边界导出（kvo_export_tiered_attn_chunks）。
+    int                  n_swa_model  = 0;
 };
 
 extern config g_cfg;
@@ -124,11 +130,18 @@ inline bool swa_debug() {
 //             a cache hits, restores and still recomputes everything
 //   opaque  - force the whole-prefix path
 //   off     - never cache
+//
+// swa_geom: SWA 缓存几何指纹串（n_parallel/n_ubatch/kv_unified/n_ctx）。
+// SWA 模型的 restore 输出一致性依赖导出/恢复两侧 alive 布局一致，而 alive
+// 布局由缓存容量决定；几何不一致的快照必须不可命中（否则恢复即漂移），
+// 故当模型 n_swa > 0 时该串参与 fp_src。dense 模型传空串，fp 不变，
+// 存量 store 保持有效。
 bool init(const std::string & url, int chunk_size, int reserved_seq,
           const llama_model * model, const std::string & model_path,
           const std::string & cache_type_k, const std::string & cache_type_v,
           bool xdtype, uint32_t n_rot_k, uint32_t n_rot_v,
-          bool has_recurrent, bool swa_full, const std::string & policy);
+          bool has_recurrent, bool swa_full, const std::string & policy,
+          const std::string & swa_geom = "");
 
 void shutdown();
 
