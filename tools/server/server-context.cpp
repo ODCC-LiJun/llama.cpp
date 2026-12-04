@@ -5243,6 +5243,8 @@ private:
                         if (kvo_snap_active && batch.size() > n_tokens_prev) {
                             const int np = (int) slot.prompt.n_tokens();
                             if (np % kvo::g_cfg.chunk_size == 0 && np >= kvo_snap_bmin && np <= kvo_snap_b0) {
+                                SLT_DBG(slot, "kvo snapshot: forcing aligned batch boundary at %d "
+                                        "(snapshot window [%d, %d])\n", np, kvo_snap_bmin, kvo_snap_b0);
                                 break;
                             }
                         }
@@ -5384,6 +5386,18 @@ private:
                         if (n_tokens_start % C == 0 &&
                                 n_tokens_start >= b_min && n_tokens_start <= b0) {
                             kvo_export_window_snapshot(slot, n_tokens_start);
+                        } else if (n_tokens_start >= b_min && n_tokens_start <= b0) {
+                            // A batch starting off-grid inside the window cannot take
+                            // a snapshot here. This is expected when a checkpoint or
+                            // user-message break lands inside the window: the fill
+                            // loop below forces a break on the NEXT boundary, so the
+                            // boundary itself still gets its snapshot. Log it anyway -
+                            // the old tail-mark trigger silently skipped here and left
+                            // the restore path with nothing to find.
+                            SLT_INF(slot, "kv offload: no snapshot at batch start %d (not chunk-aligned; "
+                                    "n_task = %d, snapshot window [%d, %d], chunk = %d); the next window "
+                                    "boundary will still be snapshotted\n",
+                                    n_tokens_start, n_task, b_min, b0, C);
                         }
                     }
                 }
