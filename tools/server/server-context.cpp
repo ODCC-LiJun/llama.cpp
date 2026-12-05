@@ -1540,7 +1540,7 @@ private:
                           params_base.kvo_xdtype,
                           llama_kv_cache_rot_k(ctx_tgt), llama_kv_cache_rot_v(ctx_tgt),
                           llama_memory_has_recurrent(ctx_tgt), params_base.swa_full,
-                          params_base.kv_unified,
+                          params_base.kv_unified, (int) params_base.n_rs_seq,
                           params_base.kvo_arch_policy, kvo_swa_geom)) {
                 kvo::g_cfg.async_store = params_base.kvo_async_store;
                 kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
@@ -3863,6 +3863,21 @@ private:
             slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, i * C, (i + 1) * C);
             slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
             restored = (i + 1) * C;
+            // KVOF v3.1.5 (M5): a chunk copied from the wrong interval still
+            // advances `restored` (seq_cp returns void), so verify where the copy
+            // actually landed. Paged-only memories only: on hybrid the recurrent
+            // sub-cache is still empty here (written after the loop) and
+            // seq_pos_max is the min over both sub-caches.
+            if (!kvo::g_cfg.has_recurrent) {
+                const int landed = (int) llama_memory_seq_pos_max(
+                    llama_get_memory(slot.ctx_tgt), slot.id);
+                if (landed != restored - 1) {
+                    SLT_WRN(slot, "kv offload: chunk %d landed at pos_max %d, want %d; "
+                            "aborting restore\n", i, landed, restored - 1);
+                    slot.mem.seq_rm(slot.id, 0, -1);
+                    return 0;
+                }
+            }
             if (kvo::swa_debug()) {
                 SLT_INF(slot, "kvo-swa-debug: chunk %d imported (%zu bytes)\n", i, ablob.size());
             }
@@ -4038,10 +4053,17 @@ private:
 
         // 两层缓存的最终位置校验：seq_pos_max 是 attention 与 recurrent
         // 子缓存的最小值，因此即使各层账面一致，也能抓到缺失的尾部状态。
+        //
+        // KVOF v3.1.5 (M5): double-sided. seq_cp returns void and a chunk whose
+        // blob belongs to another interval still increments `restored`, so a hole
+        // in the middle of the prefix passed the old `pos_max+1 >= restored`
+        // check. Assert both ends: pos_min must be the base we started from and
+        // pos_max the last imported token.
+        const int pos_min = (int) llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id);
         const int pos_max = (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
-        if (pos_max + 1 < restored) {
-            SLT_WRN(slot, "kv offload: tiered restore incomplete (pos_max = %d, want %d), "
-                    "recomputing\n", pos_max, restored - 1);
+        if (pos_max != restored - 1 || pos_min != base) {
+            SLT_WRN(slot, "kv offload: tiered restore landed at [%d, %d], want [%d, %d], "
+                    "recomputing\n", pos_min, pos_max, base, restored - 1);
             slot.mem.seq_rm(slot.id, 0, -1);
             return 0;
         }
@@ -4130,6 +4152,21 @@ private:
             slot.mem.seq_cp(kvo::g_cfg.reserved_seq, slot.id, i * C, (i + 1) * C);
             slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
             restored = (i + 1) * C;
+            // KVOF v3.1.5 (M5): a chunk copied from the wrong interval still
+            // advances `restored` (seq_cp returns void), so verify where the copy
+            // actually landed. Paged-only memories only: on hybrid the recurrent
+            // sub-cache is still empty here (written after the loop) and
+            // seq_pos_max is the min over both sub-caches.
+            if (!kvo::g_cfg.has_recurrent) {
+                const int landed = (int) llama_memory_seq_pos_max(
+                    llama_get_memory(slot.ctx_tgt), slot.id);
+                if (landed != restored - 1) {
+                    SLT_WRN(slot, "kv offload: chunk %d landed at pos_max %d, want %d; "
+                            "aborting restore\n", i, landed, restored - 1);
+                    slot.mem.seq_rm(slot.id, 0, -1);
+                    return 0;
+                }
+            }
         }
 
         if (restored <= base) {

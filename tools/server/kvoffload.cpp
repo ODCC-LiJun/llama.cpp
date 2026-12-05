@@ -298,7 +298,7 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
           const llama_model * model, const std::string & model_path,
           const std::string & cache_type_k, const std::string & cache_type_v,
           bool xdtype, uint32_t n_rot_k, uint32_t n_rot_v,
-          bool has_recurrent, bool swa_full, bool kv_unified,
+          bool has_recurrent, bool swa_full, bool kv_unified, int n_rs_seq,
           const std::string & policy,
           const std::string & swa_geom) {
     if (url.empty()) {
@@ -460,6 +460,21 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     g_cfg.replay_tokens   = 128;
     g_cfg.window_ram_only = true;
     g_cfg.has_recurrent   = has_recurrent;
+
+    // --rs-snapshots > 0 lets a partial seq_rm roll the recurrent state back to
+    // an earlier plane and leaves rs_idx[seq] != 0. The blob does not carry that
+    // index and state_read forces plane 0, so an object exported from plane k
+    // would be restored as plane 0: position checks pass, content is from another
+    // point in the sequence. Refuse to export in that configuration (misses are
+    // safe, silent wrong state is not). The flag is per-process and affects only
+    // the recurrent sub-cache, so reads of objects written without it stay valid.
+    if (n_rs_seq > 0) {
+        g_cfg.rs_idx_unsafe = true;
+        fprintf(stderr, "%s: --rs-snapshots %d is not compatible with kv offload: the rollback "
+                "plane index is not part of the exported blob, so exports are disabled (restores "
+                "of existing objects remain valid)\n", __func__, n_rs_seq);
+        fflush(stderr);
+    }
 
     // parse http://host:port
     const std::string prefix = "http://";
@@ -1022,6 +1037,22 @@ bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
     return llama_state_seq_set_data_ext(ctx, blob.data(), blob.size(), seq, flags) == blob.size();
 }
 
+// Exports are refused when the process keeps a rollback plane index that the blob
+// does not describe (see --rs-snapshots in init). Misses cost a re-prefill; a
+// state restored from the wrong plane costs correctness, silently.
+static bool export_allowed() {
+    if (!g_cfg.rs_idx_unsafe) {
+        return true;
+    }
+    static std::atomic<int> n_logged{0};
+    if (n_logged.fetch_add(1) < 3) {
+        fprintf(stderr, "kv offload: export skipped: --rs-snapshots > 0 (rollback plane index is "
+                "not part of the blob; restoring it as plane 0 would be silently wrong)\n");
+        fflush(stderr);
+    }
+    return false;
+}
+
 // A chunk key is a prefix hash, so one key has exactly one native representation.
 // The store answers 400 "content/key conflict" when the key exists with different
 // bytes - a re-export after a cross-dtype transcode, a re-run with a different
@@ -1053,7 +1084,7 @@ static bool put_ok(const std::string & key, const httplib::Result & res) {
 static bool store_tiered(const std::string & key, const std::vector<uint8_t> & blob,
                          const chunk_meta & meta, const char * tier,
                          int ttl_override = 0) {
-    if (!g_cfg.enabled) {
+    if (!g_cfg.enabled || !export_allowed()) {
         return false;
     }
     const bool window = strcmp(tier, "window") == 0;
@@ -1089,7 +1120,7 @@ static bool store_tiered(const std::string & key, const std::vector<uint8_t> & b
 
 bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
                  const chunk_meta & meta) {
-    if (!g_cfg.enabled) {
+    if (!g_cfg.enabled || !export_allowed()) {
         return false;
     }
     if (g_cfg.m == mode::tiered) {
