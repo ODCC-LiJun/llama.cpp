@@ -143,8 +143,8 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
           const llama_model * model, const std::string & model_path,
           const std::string & cache_type_k, const std::string & cache_type_v,
           bool xdtype, uint32_t n_rot_k, uint32_t n_rot_v,
-          bool has_recurrent, bool swa_full, const std::string & policy,
-          const std::string & swa_geom = "");
+          bool has_recurrent, bool swa_full, bool kv_unified,
+          const std::string & policy, const std::string & swa_geom = "");
 
 void shutdown();
 

@@ -311,9 +311,6 @@ struct server_slot {
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
-    // KV offload: this slot's sequence id is reserved as the offload temp sequence
-    bool kvo_reserved = false;
-
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -1439,6 +1436,25 @@ private:
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
 
+        // KVOF v3.1.5 geometry trace: size_swa is not exposed by the API, but it
+        // is what decides the SWA ring layout. Print it on EVERY server (with or
+        // without offload) so an offload run and its baseline can be diffed on
+        // one line instead of inferring the geometry from a restore miss.
+        if (llama_model_n_swa(model_tgt) > 0) {
+            const uint32_t size_base = llama_n_ctx_seq(ctx_tgt);
+            const uint32_t size_swa = params_base.swa_full
+                ? size_base
+                : GGML_PAD(std::min(size_base,
+                          (uint32_t) llama_model_n_swa(model_tgt) *
+                          (params_base.kv_unified ? llama_n_seq_max(ctx_tgt) : 1u) +
+                          llama_n_ubatch(ctx_tgt)), 256);
+            SRV_INF("swa geometry: n_parallel=%d kv_unified=%d n_ctx=%u n_ctx_seq=%u "
+                    "n_seq_max=%u n_ubatch=%u size_swa=%u swa_full=%d\n",
+                    params_base.n_parallel, (int) params_base.kv_unified, llama_n_ctx(ctx_tgt),
+                    size_base, llama_n_seq_max(ctx_tgt), llama_n_ubatch(ctx_tgt),
+                    size_swa, (int) params_base.swa_full);
+        }
+
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
 
@@ -1499,14 +1515,19 @@ private:
                 std::to_string(params_base.n_ubatch) + "|" +
                 (params_base.kv_unified ? "u" : "s") + "|" +
                 std::to_string(params_base.n_ctx);
+            // KVOF v3.1.5: n_parallel is never bumped (see server.cpp), so the
+            // scratch id only exists under kv_unified, where it is n_parallel -
+            // one past the last slot, on the shared stream. A non-unified cache
+            // has no free id; kvo::init refuses the modes that need one.
             const int kvo_reserved_seq = params_base.kv_unified
-                ? params_base.n_parallel : params_base.n_parallel - 1;
+                ? params_base.n_parallel : -1;
             if (kvo::init(params_base.kvo_offload_url, params_base.kvo_chunk_size,
                           kvo_reserved_seq, model_tgt, params_base.model.path,
                           ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
                           params_base.kvo_xdtype,
                           llama_kv_cache_rot_k(ctx_tgt), llama_kv_cache_rot_v(ctx_tgt),
                           llama_memory_has_recurrent(ctx_tgt), params_base.swa_full,
+                          params_base.kv_unified,
                           params_base.kvo_arch_policy, kvo_swa_geom)) {
                 kvo::g_cfg.async_store = params_base.kvo_async_store;
                 kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
@@ -1522,8 +1543,15 @@ private:
             slots.emplace_back();
         }
 
+        // KVOF v3.1.5: no slot is reserved. The scratch sequence used by the
+        // export/import paths is id n_parallel under kv_unified - outside the
+        // slot range, sharing the stream - so all n_parallel slots stay usable
+        // exactly as on a server started without offload. (The pre-3.1.5 code
+        // bumped n_parallel and parked the extra slot; that changed n_seq_max,
+        // hence size_swa, and cost one slot of concurrency.)
         if (kvo::g_cfg.enabled) {
-            slots.back().kvo_reserved = true;
+            SRV_INF("kv offload: %d slots usable, scratch sequence = %d (outside the slot range, "
+                    "no slot reserved)\n", params_base.n_parallel, kvo::g_cfg.reserved_seq);
         }
 
         // try speculative decoding
@@ -1847,11 +1875,6 @@ private:
                         return ret;
                     }
 
-                    // never launch onto the kv offload reserved slot
-                    if (ret->kvo_reserved) {
-                        return nullptr;
-                    }
-
                 SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
             }
         }
@@ -1862,11 +1885,6 @@ private:
 
             for (server_slot & slot : slots) {
                 if (task.id_slot != -1 && slot.id != task.id_slot) {
-                    continue;
-                }
-
-                // skip the slot if it is reserved for kv offload
-                if (slot.kvo_reserved) {
                     continue;
                 }
 
@@ -2702,7 +2720,7 @@ private:
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && slot.id != exclude_id_slot && !slot.kvo_reserved) {
+            if (!slot.is_processing() && slot.id != exclude_id_slot) {
                 free_slots.push_back(&slot);
             }
         }

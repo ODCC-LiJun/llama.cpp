@@ -144,25 +144,22 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         if (!params.kvo_offload_url.empty()) {
-            // KV offload needs one extra sequence id for range export/import.
+            // KVOF v3.1.5: n_parallel is never bumped for offload.
             //
-            // KVOF v3.1.5: only bump on per-stream (non-unified) caches, where
-            // the scratch sequence needs its own stream. Under kv_unified every
-            // sequence id shares one stream, so the scratch seq (id == n_parallel)
-            // costs nothing - and bumping n_parallel here would silently change
-            // the SWA cache geometry (size_swa = n_swa * n_seq_max + n_ubatch)
-            // relative to a server without offload. That geometry mismatch
-            // desyncs the SWA alive-cell layout between the exporting and the
-            // restoring process and causes greedy-decoding drift after a
-            // cross-process restore (the P1 swa restore bug).
-            if (params.kv_unified) {
-                SRV_INF("kv offload enabled (%s), unified KV: scratch seq = %d, no slot reserved\n",
-                        params.kvo_offload_url.c_str(), params.n_parallel);
-            } else {
-                params.n_parallel += 1;
-                SRV_INF("kv offload enabled (%s), n_parallel bumped to %d, last slot reserved\n",
-                        params.kvo_offload_url.c_str(), params.n_parallel);
-            }
+            // A bump changes n_seq_max and therefore the SWA cache geometry
+            // (size_swa = n_swa * n_seq_max + n_ubatch), so an offload server
+            // would allocate a different ring than the same server without
+            // offload and the exported alive-cell layout would not match on
+            // restore. Under kv_unified the scratch sequence id is n_parallel,
+            // which sits outside the slot range and costs no slot. Without
+            // kv_unified there is no free sequence id at all, so kvo::init
+            // refuses the modes that need one (see the guard in kvoffload.cpp).
+            const std::string scratch = params.kv_unified
+                ? std::to_string(params.n_parallel) : std::string("none (non-unified)");
+            SRV_INF("kv offload requested (%s): kv_unified = %d, n_parallel unchanged (%d), "
+                    "scratch seq = %s\n",
+                    params.kvo_offload_url.c_str(), params.kv_unified ? 1 : 0, params.n_parallel,
+                    scratch.c_str());
         }
     }
 
