@@ -311,6 +311,11 @@ struct server_slot {
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
+    // KV offload: this slot's sequence id is the offload scratch sequence.
+    // Only set for memories with recurrent layers, where the scratch id must be
+    // a real sequence (see kvo_reserved_seq in load_model).
+    bool kvo_reserved = false;
+
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -1516,11 +1521,19 @@ private:
                 (params_base.kv_unified ? "u" : "s") + "|" +
                 std::to_string(params_base.n_ctx);
             // KVOF v3.1.5: n_parallel is never bumped (see server.cpp), so the
-            // scratch id only exists under kv_unified, where it is n_parallel -
-            // one past the last slot, on the shared stream. A non-unified cache
-            // has no free id; kvo::init refuses the modes that need one.
-            const int kvo_reserved_seq = params_base.kv_unified
-                ? params_base.n_parallel : -1;
+            // scratch id cannot be one past the last slot when the memory has
+            // recurrent layers: llama_memory_recurrent::seq_rm/seq_cp only accept
+            // seq_id < n_seq_max (== n_parallel here) and silently drop the copy
+            // otherwise, leaving an empty scratch whose seq_rm then aborts in
+            // common_context_seq_rm. For those models the last slot's sequence is
+            // reserved instead - n_seq_max, and therefore size_swa, stays exactly
+            // what a server without offload would allocate. Paged-only memories
+            // (dense / SWA) accept the out-of-range id, so they keep every slot.
+            const bool kvo_scratch_is_slot = llama_memory_has_recurrent(ctx_tgt);
+            const int kvo_reserved_seq = !params_base.kv_unified
+                ? -1
+                : (kvo_scratch_is_slot ? (params_base.n_parallel >= 2 ? params_base.n_parallel - 1 : -1)
+                                       : params_base.n_parallel);
             if (kvo::init(params_base.kvo_offload_url, params_base.kvo_chunk_size,
                           kvo_reserved_seq, model_tgt, params_base.model.path,
                           ggml_type_name(params_base.cache_type_k), ggml_type_name(params_base.cache_type_v),
@@ -1543,13 +1556,19 @@ private:
             slots.emplace_back();
         }
 
-        // KVOF v3.1.5: no slot is reserved. The scratch sequence used by the
-        // export/import paths is id n_parallel under kv_unified - outside the
-        // slot range, sharing the stream - so all n_parallel slots stay usable
-        // exactly as on a server started without offload. (The pre-3.1.5 code
-        // bumped n_parallel and parked the extra slot; that changed n_seq_max,
-        // hence size_swa, and cost one slot of concurrency.)
-        if (kvo::g_cfg.enabled) {
+        // KVOF v3.1.5: n_parallel is never bumped. The scratch sequence used by
+        // the export/import paths is id n_parallel under kv_unified - outside the
+        // slot range, sharing the stream - so every slot stays usable on a
+        // paged-only cache (dense / SWA). A memory with recurrent layers only
+        // accepts seq_id < n_seq_max, so there the last slot's sequence becomes
+        // the scratch and that slot is parked. Either way n_seq_max (and hence
+        // size_swa) matches a server started without offload.
+        if (kvo::g_cfg.enabled && kvo::g_cfg.has_recurrent) {
+            slots.back().kvo_reserved = true;
+            SRV_INF("kv offload: %d slots usable, scratch sequence = %d (last slot reserved for "
+                    "the recurrent export/import copy)\n",
+                    params_base.n_parallel - 1, kvo::g_cfg.reserved_seq);
+        } else if (kvo::g_cfg.enabled) {
             SRV_INF("kv offload: %d slots usable, scratch sequence = %d (outside the slot range, "
                     "no slot reserved)\n", params_base.n_parallel, kvo::g_cfg.reserved_seq);
         }
@@ -1875,6 +1894,11 @@ private:
                         return ret;
                     }
 
+                    // never launch onto the kv offload scratch slot
+                    if (ret->kvo_reserved) {
+                        return nullptr;
+                    }
+
                 SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
             }
         }
@@ -1885,6 +1909,11 @@ private:
 
             for (server_slot & slot : slots) {
                 if (task.id_slot != -1 && slot.id != task.id_slot) {
+                    continue;
+                }
+
+                // skip the slot if it is reserved for kv offload
+                if (slot.kvo_reserved) {
                     continue;
                 }
 
@@ -2720,7 +2749,7 @@ private:
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && slot.id != exclude_id_slot) {
+            if (!slot.is_processing() && slot.id != exclude_id_slot && !slot.kvo_reserved) {
                 free_slots.push_back(&slot);
             }
         }
@@ -3758,15 +3787,31 @@ private:
             int best = 0;
             std::vector<int> whits;
             kvo::lookup_any(wprobes, best, &whits);
+            int n_over_budget = 0;
             for (int idx : whits) {
                 const int n = wprobes[idx].n_tokens;
                 if (n >= C && n % C == 0 && n <= Lattn && n > Lw) {
+                    // Bounded replay (--kv-replay-tokens): restoring at n leaves
+                    // n_total - n tokens for the engine to recompute. Past the
+                    // budget the snapshot is not worth its fetch: the request
+                    // falls back to a plain prefill instead of restoring a state
+                    // and immediately replaying most of the prompt.
+                    if (kvo::g_cfg.replay_tokens > 0 && n_total - n > kvo::g_cfg.replay_tokens) {
+                        n_over_budget++;
+                        continue;
+                    }
                     Lw = n;
                     wi = idx;
                 }
             }
             if (Lw == 0) {
-                SLT_INF(slot, "kv offload: tiered window miss (attn=%d), recomputing", Lattn);
+                if (n_over_budget > 0) {
+                    SLT_INF(slot, "kv offload: tiered window miss (attn=%d, %d candidates over the "
+                            "%d-token replay budget), recomputing", Lattn, n_over_budget,
+                            kvo::g_cfg.replay_tokens);
+                } else {
+                    SLT_INF(slot, "kv offload: tiered window miss (attn=%d), recomputing", Lattn);
+                }
                 return n_past_in;
             }
             L = Lw;
@@ -4326,45 +4371,81 @@ private:
             kvo_export_tiered_attn_chunks(slot);
         }
 
-        // --- recurrent window state (short TTL, RAM only) ---
-        // The window state is PINNED TO A POSITION: the recurrent cell is a single
-        // tail cell that accumulates the whole history. Exporting it at
-        // prompt+generated length (as v2 opaque did) makes the key unreachable --
-        // the next request only sends the prompt. Export exactly at the prompt
-        // boundary, using the original task tokens, so the key matches what the
-        // next turn will probe.
-        const int C       = kvo::g_cfg.chunk_size;
+        // --- recurrent window state ---
+        // Moved to the prompt boundary (kvo_export_tiered_window, called from the
+        // DONE_PROMPT branch): exporting it here used the generated length, so the
+        // recurrent tail cell carried pos = n_prompt + n_gen - 2 while the key and
+        // meta claimed n_prompt. See the comment there.
+    }
+
+    // Final window state: the recurrent tail at exactly [0, n_prompt).
+    //
+    // KVOF v3.1.5: this must run at DONE_PROMPT, i.e. after the last prompt batch
+    // and before the first generated token enters the cache. At that moment
+    // seq_cp(slot -> scratch, 0, n_prompt) copies a tail cell whose pos is
+    // n_prompt-1, which is what the key (a hash of the prompt tokens) and the
+    // meta (pos1 = n_prompt) claim. Exporting at release instead copied a tail
+    // that had already consumed the generated answer (pos = n_prompt + n_gen - 2)
+    // under a key/meta saying n_prompt - a state from the wrong position that
+    // passed every size check. The assertion below is what catches that class of
+    // bug: it compares the position actually carried by the scratch sequence with
+    // the position the object claims, and drops the object on mismatch.
+    void kvo_export_tiered_window(server_slot & slot) {
+        if (!kvo::g_cfg.partial_seq_cp_safe || !kvo::g_cfg.has_recurrent) {
+            return;
+        }
+        const int C = kvo::g_cfg.chunk_size;
+        const int n = slot.prompt.n_tokens();
         const int n_prompt = slot.task ? slot.task->n_tokens() : n;
-        if (kvo::g_cfg.has_recurrent && n_prompt >= C && n_prompt <= n) {
-            std::vector<llama_token> ptoks((size_t) n_prompt);
-            for (int i = 0; i < n_prompt; i++) {
-                ptoks[i] = slot.prompt.tokens[i];
-            }
-            const std::string wkey = kvo::tiered_window_key(ptoks);
-            if (!wkey.empty()) {
-                std::vector<std::string> probe{wkey};
-                int have_w = 0;
-                if (!kvo::lookup_longest(probe, have_w) || have_w == 0) {
-                    // seq_cp copies the recurrent tail regardless of the range,
-                    // so [0, n_prompt) lands a state whose position is n_prompt-1.
-                    slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, 0, n_prompt);
-                    std::vector<uint8_t> wblob;
-                    const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "recr", wblob);
-                    slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
-                    if (ok && !wblob.empty()) {
-                        kvo::chunk_meta meta;
-                        meta.block = 0;
-                        meta.pos0 = 0;
-                        meta.pos1 = n_prompt;
-                        meta.n_tokens = n_prompt;
-                        if (kvo::store_window(wkey, wblob, meta)) {
-                            SLT_INF(slot, "kv offload: tiered window state %d tokens (%.1f MiB), "
-                                    "ttl=%ds\n", n_prompt, wblob.size() / (1024.0 * 1024.0),
-                                    kvo::g_cfg.window_ttl);
-                        }
-                    }
-                }
-            }
+        if (n_prompt < C || n_prompt > n) {
+            return;
+        }
+        // Only the chunk-aligned prompt end is reachable: the restore accepts a
+        // window only at n <= Lattn, and Lattn is the last complete attention
+        // chunk. For a non-aligned prompt this object could never be selected
+        // (the batch-start snapshots cover those positions), and a 50 MiB blob
+        // per turn that nothing can hit is pure cost.
+        if (n_prompt % C != 0) {
+            return;
+        }
+        std::vector<llama_token> ptoks((size_t) n_prompt);
+        for (int i = 0; i < n_prompt; i++) {
+            ptoks[i] = slot.prompt.tokens[i];
+        }
+        const std::string wkey = kvo::tiered_window_key(ptoks);
+        if (wkey.empty()) {
+            return;
+        }
+        std::vector<std::string> probe{wkey};
+        int have_w = 0;
+        if (kvo::lookup_longest(probe, have_w) && have_w > 0) {
+            return; // already on the node
+        }
+
+        slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, 0, n_prompt);
+        const int pos_max_scratch = (int) llama_memory_seq_pos_max(
+            llama_get_memory(slot.ctx_tgt), kvo::g_cfg.reserved_seq);
+        std::vector<uint8_t> wblob;
+        const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "recr", wblob);
+        slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+        if (pos_max_scratch != n_prompt - 1) {
+            SLT_WRN(slot, "kv offload: window state dropped: scratch carries pos_max = %d, "
+                    "object claims %d (exported after generation started?)\n",
+                    pos_max_scratch, n_prompt - 1);
+            return;
+        }
+        if (!ok || wblob.empty()) {
+            return;
+        }
+        kvo::chunk_meta meta;
+        meta.block = 0;
+        meta.pos0 = 0;
+        meta.pos1 = n_prompt;
+        meta.n_tokens = n_prompt;
+        if (kvo::store_window(wkey, wblob, meta)) {
+            SLT_INF(slot, "kv offload: tiered window state %d tokens (%.1f MiB) at prompt boundary, "
+                    "ttl=%ds\n", n_prompt, wblob.size() / (1024.0 * 1024.0),
+                    kvo::g_cfg.window_ttl);
         }
     }
 
@@ -5997,6 +6078,16 @@ private:
                         SLT_INF(slot, "%s", "kvo-swa-debug: prompt-boundary attn export\n");
                     }
                     kvo_export_tiered_attn_chunks(slot);
+                }
+
+                // KVOF v3.1.5: the recurrent window state is exported here too -
+                // the slot sequence covers exactly [0, n_prompt) and the tail cell
+                // carries pos = n_prompt-1, matching the key and meta. Exporting it
+                // at release used a tail that had already consumed the generated
+                // answer under a key claiming n_prompt.
+                if (kvo::g_cfg.enabled && kvo::g_cfg.m == kvo::mode::tiered &&
+                        kvo::g_cfg.has_recurrent) {
+                    kvo_export_tiered_window(slot);
                 }
 
                 // prompt evaluated for next-token prediction

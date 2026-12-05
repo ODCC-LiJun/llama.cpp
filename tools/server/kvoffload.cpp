@@ -424,12 +424,19 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     // desyncs the SWA alive-cell layout from a server started without offload.
     // Refuse the combination instead of aborting mid-request; opaque_direct
     // writes the slot sequence directly and never needs a scratch id.
-    if (!g_cfg.opaque_direct && !kv_unified) {
-        fprintf(stderr, "%s: KV offload disabled: mode '%s' merges ranges with seq_cp "
-                "through a scratch sequence, which requires --kv-unified (a non-unified "
-                "per-stream cache asserts on partial seq_cp); start with --kv-unified, or "
-                "use --kv-arch-policy opaque on an architecture that supports direct "
-                "whole-prefix objects\n", __func__, mode_name(m));
+    if (!g_cfg.opaque_direct && reserved_seq < 0) {
+        if (!kv_unified) {
+            fprintf(stderr, "%s: KV offload disabled: mode '%s' merges ranges with seq_cp "
+                    "through a scratch sequence, which requires --kv-unified (a non-unified "
+                    "per-stream cache asserts on partial seq_cp); start with --kv-unified, or "
+                    "use --kv-arch-policy opaque on an architecture that supports direct "
+                    "whole-prefix objects\n", __func__, mode_name(m));
+        } else {
+            fprintf(stderr, "%s: KV offload disabled: mode '%s' needs a scratch sequence, but "
+                    "this memory has recurrent layers (so the id must be a real slot) and "
+                    "n_parallel is 1 - start with -np 2 or more, or use --kv-arch-policy "
+                    "opaque\n", __func__, mode_name(m));
+        }
         fflush(stderr);
         return false;
     }
