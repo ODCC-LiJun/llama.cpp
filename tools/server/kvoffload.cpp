@@ -1007,8 +1007,10 @@ bool state_get(llama_context * ctx, llama_seq_id seq, const char * kind,
     } else if (strcmp(kind, "swa") == 0) {
         // KVOF v3.1.5: swa sub-cache only. On llama_kv_cache_iswa the base
         // (full-attention) sub-cache has swa_type NONE and skips states under
-        // PARTIAL_ONLY (== SWA_ONLY), so this flag selects exactly the SWA
-        // ring cells - the dummy-cell fill channel (see kvo_restore_tiered).
+        // PARTIAL_ONLY (== SWA_ONLY), so this flag selects exactly the SWA ring
+        // cells. Diagnostic channel only - the server does not export SWA ring
+        // states (a partial ring cannot be made bit-identical to a fresh prefill,
+        // see kvo_restore_tiered), but it is the only way to inspect the ring.
         flags = LLAMA_STATE_SEQ_FLAGS_SWA_ONLY;
     } else if (strcmp(kind, "whole") != 0) {
         flags = LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
