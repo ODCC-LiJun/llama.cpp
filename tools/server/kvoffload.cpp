@@ -821,9 +821,10 @@ bool lookup_any(const std::vector<probe> & probes, int & best_tokens,
 
 // P6-B: when the pool is dtype-agnostic, every fetch states which representation
 // this context can restore. The storage node transcodes on demand and echoes the
-// rotation it applied; restore then verifies both against this context's own
-// values, so a node that ignored the request fails loudly instead of silently
-// handing back a blob with the wrong rotation.
+// rotation it applied. The client checks the response before the body is used:
+// sha256 over the returned bytes, then dtype/n_rot against this context's own
+// values (see verify_chunk_response below). A node that ignored the request, or
+// served a dirty cache entry, is treated as a miss instead of being restored.
 static std::string chunk_url(const std::string & key) {
     if (!kvo::g_cfg.xdtype) {
         return "/v1/chunks/" + key;
@@ -855,6 +856,67 @@ static void log_fetch_failure(const std::string & url, const httplib::Result & r
     fflush(stderr);
 }
 
+// Reject a chunk response before its body reaches state_set. The store echoes
+// X-KVOF-SHA256 over the bytes it actually returns, and - for cross-dtype
+// requests - the dtype/rotation it transcoded to. Without this check a flipped
+// byte, a node that ignored ?ctk=&nrotk=, or a dirty cache entry ("declared
+// q4_0, f16 bytes") would be restored silently: state_read only rejects a blob
+// when a layer type is outright incompatible, and a wrong rotation or geometry
+// can pass both the size and the position checks.
+//
+// Missing headers count as unverifiable -> miss. Otherwise a node that simply
+// omits them would permanently disable verification. DTYPE/NROT are only
+// required for xdtype fetches: in a native pool the key itself is dtype-specific
+// (cache_type is part of the fingerprint), so the node has nothing to transcode.
+static void log_verify_failure(const std::string & key, const char * why,
+                               const std::string & detail) {
+    static std::atomic<int> n_logged{0};
+    if (n_logged.fetch_add(1) >= 5) {
+        return;
+    }
+    const std::string suffix = detail.empty() ? std::string() : " (" + detail + ")";
+    fprintf(stderr, "kv offload: fetch %s rejected: %s%s\n", key.c_str(), why, suffix.c_str());
+    fflush(stderr);
+}
+
+static bool verify_chunk_response(const std::string & key, const httplib::Result & res) {
+    const std::string sha = res->get_header_value("X-KVOF-SHA256");
+    if (sha.empty()) {
+        log_verify_failure(key, "header missing", "X-KVOF-SHA256");
+        return false;
+    }
+    const std::string got = sha256_hex(res->body.data(), res->body.size());
+    if (got != sha) {
+        log_verify_failure(key, "sha mismatch", got + " != " + sha);
+        return false;
+    }
+    if (!kvo::g_cfg.xdtype) {
+        return true;
+    }
+    const std::string dt = res->get_header_value("X-KVOF-DTYPE");
+    if (dt.empty()) {
+        log_verify_failure(key, "header missing", "X-KVOF-DTYPE");
+        return false;
+    }
+    const std::string want_dt = kvo::g_cfg.cache_type_k + "/" + kvo::g_cfg.cache_type_v;
+    if (dt != want_dt) {
+        log_verify_failure(key, "dtype mismatch", dt + " != " + want_dt);
+        return false;
+    }
+    const std::string nr = res->get_header_value("X-KVOF-NROT");
+    if (nr.empty()) {
+        log_verify_failure(key, "header missing", "X-KVOF-NROT");
+        return false;
+    }
+    const std::string want_nr =
+        std::to_string(kvo::g_cfg.n_rot_k) + "/" + std::to_string(kvo::g_cfg.n_rot_v);
+    if (nr != want_nr) {
+        log_verify_failure(key, "nrot mismatch", nr + " != " + want_nr);
+        return false;
+    }
+    return true;
+}
+
 bool fetch_chunk(const std::string & key, std::vector<uint8_t> & out) {
     if (!g_cfg.enabled) {
         return false;
@@ -865,6 +927,9 @@ bool fetch_chunk(const std::string & key, std::vector<uint8_t> & out) {
     auto res = client().Get(url.c_str());
     if (!res || res->status != 200) {
         log_fetch_failure(url, res);
+        return false;
+    }
+    if (!verify_chunk_response(key, res)) {
         return false;
     }
 
@@ -896,6 +961,9 @@ bool fetch_chunk_par(const std::string & key, std::vector<uint8_t> & out) {
     auto res = client_tls().Get(url.c_str());
     if (!res || res->status != 200) {
         log_fetch_failure(url, res);
+        return false;
+    }
+    if (!verify_chunk_response(key, res)) {
         return false;
     }
     out.assign(res->body.begin(), res->body.end());
@@ -947,6 +1015,32 @@ bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
     return llama_state_seq_set_data_ext(ctx, blob.data(), blob.size(), seq, flags) == blob.size();
 }
 
+// A chunk key is a prefix hash, so one key has exactly one native representation.
+// The store answers 400 "content/key conflict" when the key exists with different
+// bytes - a re-export after a cross-dtype transcode, a re-run with a different
+// batch split, a restored-then-re-exported prefix. That is not a failure: the
+// object is already in the pool and every reader gets the stored one. Treating it
+// as an error turns repeat exports into a retry storm and, with the async store
+// queue, can make a whole run look like it failed to export.
+static bool put_ok(const std::string & key, const httplib::Result & res) {
+    if (!res) {
+        return false;
+    }
+    if (res->status == 200) {
+        return true;
+    }
+    if (res->status == 400 && res->body.find("content/key conflict") != std::string::npos) {
+        static std::atomic<int> n_logged{0};
+        if (n_logged.fetch_add(1) < 5) {
+            fprintf(stderr, "kv offload: store %s already present with different bytes "
+                    "(content/key conflict), keeping the stored object\n", key.c_str());
+            fflush(stderr);
+        }
+        return true;
+    }
+    return false;
+}
+
 // v3 tiered PUT: per-object descriptor carries tier / TTL / ram_only so the node
 // can keep the minute-scale window state out of the persistent SSD pool.
 static bool store_tiered(const std::string & key, const std::vector<uint8_t> & blob,
@@ -983,7 +1077,7 @@ static bool store_tiered(const std::string & key, const std::vector<uint8_t> & b
     std::lock_guard<std::mutex> lock(g_cli_mutex);
     auto res = client().Put(("/v1/chunks/" + key).c_str(), headers,
                             (const char *) blob.data(), blob.size(), "application/octet-stream");
-    return res && (res->status == 200);
+    return put_ok(key, res);
 }
 
 bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
@@ -1018,7 +1112,7 @@ bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
     std::lock_guard<std::mutex> lock(g_cli_mutex);
     auto res = client().Put(("/v1/chunks/" + key).c_str(), headers,
                             (const char *) blob.data(), blob.size(), "application/octet-stream");
-    return res && (res->status == 200);
+    return put_ok(key, res);
 }
 
 bool store_window(const std::string & key, const std::vector<uint8_t> & blob,
