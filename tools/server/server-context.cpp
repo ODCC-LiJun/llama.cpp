@@ -3810,6 +3810,145 @@ private:
             return base;
         }
 
+        // KVOF v3.1.5 SWA ring alignment.
+        //
+        // The imported chunks carry the exporting server's alive SWA cells
+        // (positions >= its ring start Xr), so the restored swa pos_min IS the
+        // exporting prompt's ring start. A baseline prefill of THIS prompt would
+        // have its ring start at n_prompt - size_swa instead. Two consequences:
+        //
+        //  1) CORRECTNESS: if the hit is less than one window past Xr, the first
+        //     replayed query's window reaches below Xr, i.e. it needs real K/V
+        //     cells the import does not have. No dummy content can stand in for
+        //     them, so the partial restore is dropped and the engine prefills
+        //     from 0 (this part is always on).
+        //
+        //  2) LAYOUT: the missing front cells [n_prompt - size_swa, Xr) make the
+        //     alive-cell SET differ from a fresh prefill. Filling them with dummy
+        //     cells is NOT enough to make greedy output match: the chunk import
+        //     allocates from head 0, so a restored cell at position p lands at
+        //     index p - Xr, while a fresh prefill puts it at p mod size_swa. The
+        //     fill would add the cells at the wrong end of the ring. Measured on
+        //     gemma-3-4b (8870 vs 8872 tokens): with fill the restore flips at
+        //     char 22, without at char 65 - and a plain no-offload server reusing
+        //     the same slot across the two questions also flips at 65. Bit-exact
+        //     layout needs the import to start at head = Xr - ring_start (or a
+        //     core API placing cells at explicit indices), so the fill stays
+        //     behind KVOF_SWA_DUMMY_FILL as a diagnostic, OFF by default.
+        if (kvo::g_cfg.n_swa_model > 0 && !kvo::g_cfg.has_recurrent) {
+            const int swa_pos_min = (int) llama_memory_seq_pos_min(llama_get_memory(slot.ctx_tgt), slot.id);
+            if (swa_pos_min >= 0) {
+                // replicate llama_kv_cache_iswa's size_swa (llama-kv-cache-iswa.cpp:
+                // "the SWA cache is always padded to 256"); it is not exposed via
+                // the API. size_base == kv_size == cparams.n_ctx_seq (what the
+                // iswa cache was constructed with), the rest from the same
+                // cparams, so the value matches the live cache. swa_full replaces
+                // the formula with size_base (same constructor), so it must be
+                // replicated too.
+                const uint32_t n_seq_max_l = llama_n_seq_max(slot.ctx_tgt);
+                const bool     unified     = params_base.kv_unified;
+                const uint32_t size_base   = llama_n_ctx_seq(slot.ctx_tgt);
+                const uint32_t size_swa = params_base.swa_full
+                    ? size_base
+                    : GGML_PAD(std::min(size_base,
+                              (uint32_t) kvo::g_cfg.n_swa_model * (unified ? n_seq_max_l : 1u) +
+                              llama_n_ubatch(slot.ctx_tgt)), 256);
+                const int ring_start = std::max(0, n_total - (int) size_swa);
+                const int n_dummy    = swa_pos_min - ring_start;
+
+                if (n_dummy > 0 && restored < swa_pos_min + (int) kvo::g_cfg.n_swa_model) {
+                    SLT_WRN(slot, "kv offload: swa restore hit %d is within one swa window of the "
+                            "restored ring start %d, recomputing\n", restored, swa_pos_min);
+                    slot.mem.seq_rm(slot.id, 0, -1);
+                    return 0;
+                }
+
+                static const bool kvo_swa_dummy_fill = getenv("KVOF_SWA_DUMMY_FILL") != nullptr;
+                if (n_dummy > 0 && unified && kvo_swa_dummy_fill) {
+                    if (n_dummy > (int) kvo::g_cfg.n_swa_model) {
+                        // state_write("swa") masks cells against the scratch seq's
+                        // own pos_max, so only one window can travel in one
+                        // state_get; the front cells stay empty (masked for every
+                        // query, guard above), attention stays correct.
+                        SLT_WRN(slot, "kv offload: swa front gap %d exceeds one swa window, "
+                                "fill limited to the last %d cells\n",
+                                n_dummy, (int) kvo::g_cfg.n_swa_model);
+                    }
+                    // llama_decode rejects seq_id >= n_seq_max (llama-batch.cpp),
+                    // and the reserved seq (== n_parallel under kv_unified) is
+                    // outside that range. Borrow an idle slot sequence instead:
+                    // update_slots is single-threaded, so a sequence holding no
+                    // cells is safe for this synchronous decode and is cleared
+                    // afterwards.
+                    int rseq = -1;
+                    for (int s = 0; s < (int) llama_n_seq_max(slot.ctx_tgt); s++) {
+                        if (s != slot.id &&
+                                (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), s) < 0) {
+                            rseq = s;
+                            break;
+                        }
+                    }
+                    bool ok = rseq >= 0;
+                    const int n_fill = std::min(n_dummy, (int) kvo::g_cfg.n_swa_model);
+                    const int fill0  = swa_pos_min - n_fill;
+                    for (int off = 0; ok && off < n_fill; ) {
+                        const int cnt = std::min(n_fill - off, (int) llama_n_batch(slot.ctx_tgt));
+                        llama_batch b = llama_batch_init(cnt, 0, 1);
+                        for (int i = 0; i < cnt; i++) {
+                            b.token   [i] = toks[fill0 + off + i];
+                            b.pos     [i] = fill0 + off + i;
+                            b.n_seq_id[i] = 1;
+                            b.seq_id  [i][0] = rseq;
+                            b.logits  [i] = 0;
+                        }
+                        b.n_tokens = cnt;
+                        ok = llama_decode(slot.ctx_tgt, b) == 0;
+                        llama_batch_free(b);
+                        off += cnt;
+                    }
+                    std::vector<uint8_t> dblob;
+                    if (ok && kvo::state_get(slot.ctx_tgt, rseq, "swa", dblob)) {
+                        // seq_rm is NOT optional: it drops the base-sub-cache cells
+                        // the dummy decode produced. Without it seq_cp would copy
+                        // those (garbage) base cells into the slot, colliding with
+                        // the chunk-restored positions.
+                        slot.mem.seq_rm(rseq, 0, -1);
+                        if (kvo::state_set(slot.ctx_tgt, rseq, "swa", dblob)) {
+                            slot.mem.seq_cp(rseq, slot.id, fill0, swa_pos_min);
+                        } else {
+                            ok = false;
+                        }
+                    } else if (ok) {
+                        ok = false;
+                    }
+                    // seq_rm(-1) means "every sequence" in llama_kv_cache and would
+                    // wipe the whole cache - never call it with an invalid id.
+                    if (rseq >= 0) {
+                        slot.mem.seq_rm(rseq, 0, -1);
+                    }
+                    if (ok) {
+                        const int pos_min_after = (int) llama_memory_seq_pos_min(
+                                llama_get_memory(slot.ctx_tgt), slot.id);
+                        ok = pos_min_after == fill0;
+                        if (ok) {
+                            SLT_INF(slot, "kv offload: swa layout aligned with %d dummy cells "
+                                    "[pos %d, %d) (baseline ring start %d, scratch seq %d)\n",
+                                    n_fill, fill0, swa_pos_min, ring_start, rseq);
+                        } else {
+                            SLT_WRN(slot, "kv offload: swa dummy fill landed at pos_min %d, want %d\n",
+                                    pos_min_after, fill0);
+                        }
+                    } else {
+                        SLT_WRN(slot, "%s", "kv offload: swa dummy fill failed, alive layout may drift\n");
+                    }
+                } else if (kvo::swa_debug()) {
+                    SLT_INF(slot, "kvo-swa-debug: swa pos_min=%d ring_start=%d n_dummy=%d "
+                            "unified=%d fill=%d\n", swa_pos_min, ring_start, n_dummy,
+                            (int) unified, (int) kvo_swa_dummy_fill);
+                }
+            }
+        }
+
         // 5) write the recurrent state directly into the slot (RECR_ONLY), AFTER
         //    all attention merges. Since step 2 restores exactly to the window
         //    position, attn and recr end at the same token and no recurrent

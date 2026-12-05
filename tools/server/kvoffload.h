@@ -206,6 +206,8 @@ void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,
 // different storage tiers with two different TTLs.
 //   kind = "attn" -> LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY
 //   kind = "recr" -> LLAMA_STATE_SEQ_FLAGS_RECR_ONLY
+//   kind = "swa"  -> LLAMA_STATE_SEQ_FLAGS_SWA_ONLY (iswa: swa sub-cache only,
+//                    the base full-attention sub-cache is skipped)
 // On a non-hybrid context "attn" means the whole KV cache (recurrent is absent).
 bool state_get(llama_context * ctx, llama_seq_id seq, const char * kind,
                std::vector<uint8_t> & out);

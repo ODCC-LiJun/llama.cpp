@@ -882,6 +882,12 @@ bool state_get(llama_context * ctx, llama_seq_id seq, const char * kind,
     llama_state_seq_flags flags = 0;
     if (strcmp(kind, "recr") == 0) {
         flags = LLAMA_STATE_SEQ_FLAGS_RECR_ONLY;
+    } else if (strcmp(kind, "swa") == 0) {
+        // KVOF v3.1.5: swa sub-cache only. On llama_kv_cache_iswa the base
+        // (full-attention) sub-cache has swa_type NONE and skips states under
+        // PARTIAL_ONLY (== SWA_ONLY), so this flag selects exactly the SWA
+        // ring cells - the dummy-cell fill channel (see kvo_restore_tiered).
+        flags = LLAMA_STATE_SEQ_FLAGS_SWA_ONLY;
     } else if (strcmp(kind, "whole") != 0) {
         flags = LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
     }
@@ -901,6 +907,8 @@ bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
     llama_state_seq_flags flags = 0;
     if (strcmp(kind, "recr") == 0) {
         flags = LLAMA_STATE_SEQ_FLAGS_RECR_ONLY;
+    } else if (strcmp(kind, "swa") == 0) {
+        flags = LLAMA_STATE_SEQ_FLAGS_SWA_ONLY;
     } else if (strcmp(kind, "whole") != 0) {
         flags = LLAMA_STATE_SEQ_FLAGS_ATTN_ONLY;
     }
