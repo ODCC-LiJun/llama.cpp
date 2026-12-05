@@ -857,6 +857,83 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     state_write_meta(io, cell_ranges, seq_id);
     state_write_data(io, cell_ranges_data);
+
+    // [TAG_RS_STATE_PLANES] only contexts that asked for rollback snapshots carry the
+    // plane trailer, so an n_rs_seq == 0 blob (the default) stays byte-identical to
+    // the pre-plane format and old blobs keep restoring.
+    if (n_rs_seq > 0) {
+        state_write_planes(io, seq_id);
+    }
+}
+
+// [TAG_RS_STATE_PLANES]
+//
+// A context created with n_rs_seq > 0 keeps (1 + n_rs_seq) copies of every recurrent
+// cell: plane 0 is the current state, plane d is the state as of d tokens before the
+// end of the last ubatch (the graph writes the whole group for the cells it processes).
+// `state_write_data` above serializes exactly one plane - the one selected by rs_idx -
+// so a blob saved from a context with no pending rollback (rs_idx == 0) loses all
+// snapshots: the restored context can no longer roll back, and a rollback right after
+// a restore reads whatever the destination buffer happened to contain.
+//
+// This trailer carries the spare planes. Design choices:
+//   - only the tail cell of a sequence is serialized per plane. The snapshots of a
+//     non-tail cell belong to an older ubatch and no engine path can consume them
+//     (seq_rm only ever rewinds the tail), so writing them would be pure write
+//     amplification: n_ctx rows per plane instead of one.
+//   - seq_id < 0 (whole-cache state) writes n_planes = 0.
+
+static constexpr uint32_t RS_PLANE_MAGIC   = 0x4C505352; // 'RSPL'
+static constexpr uint32_t RS_PLANE_VERSION = 1;
+
+void llama_memory_recurrent::state_write_planes(llama_io_write_i & io, llama_seq_id seq_id) const {
+    const uint32_t magic    = RS_PLANE_MAGIC;
+    const uint32_t version  = RS_PLANE_VERSION;
+    const uint32_t n_planes = seq_id >= 0 ? n_rs_seq : 0;
+    const int32_t  tail     = seq_id >= 0 && (size_t) seq_id < cells.size() ? cells[seq_id].tail : -1;
+    const uint32_t n_rows   = (n_planes > 0 && tail >= 0) ? 1 : 0;
+
+    io.write(&magic,    sizeof(magic));
+    io.write(&version,  sizeof(version));
+    io.write(&n_planes, sizeof(n_planes));
+    io.write(&n_rows,   sizeof(n_rows));
+
+    if (n_rows == 0) {
+        return;
+    }
+
+    const uint32_t src_row = cells[tail].src >= 0 ? (uint32_t) cells[tail].src : (uint32_t) tail;
+    const uint32_t n_layer = hparams.n_layer();
+
+    for (uint32_t p = 1; p <= n_planes; ++p) {
+        const uint32_t plane_off = p*size + src_row;
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (r_l[il] != nullptr) {
+                const int32_t  r_type_i   = (int32_t) r_l[il]->type;
+                const uint64_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+                io.write(&r_type_i,   sizeof(r_type_i));
+                io.write(&r_size_row, sizeof(r_size_row));
+                io.write_tensor(r_l[il], (size_t) plane_off*r_size_row, r_size_row);
+            }
+
+            if (p_l[il] != nullptr) {
+                const uint64_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+                io.write(&p_size_row, sizeof(p_size_row));
+                io.write_tensor(p_l[il], (size_t) plane_off*p_size_row, p_size_row);
+            }
+        }
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (s_l[il] != nullptr) {
+                const int32_t  s_type_i   = (int32_t) s_l[il]->type;
+                const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+                io.write(&s_type_i,   sizeof(s_type_i));
+                io.write(&s_size_row, sizeof(s_size_row));
+                io.write_tensor(s_l[il], (size_t) plane_off*s_size_row, s_size_row);
+            }
+        }
+    }
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -885,8 +962,95 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
         throw std::runtime_error("failed to restore kv cache");
     }
 
+    // [TAG_RS_STATE_PLANES] the spare rollback planes travel after the main section;
+    // a blob from a context without snapshots ends before this trailer, which throws
+    // here and turns the load into a clean failure (the caller recomputes).
+    if (n_rs_seq != 0) {
+        state_read_planes(io, seq_id, cell_count);
+    }
+
     if (n_rs_seq != 0) {
         set_rs_idx(seq_id, 0);
+    }
+}
+
+void llama_memory_recurrent::state_read_planes(llama_io_read_i & io, llama_seq_id dest_seq_id, uint32_t cell_count) {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_planes;
+    uint32_t n_rows;
+
+    io.read(&magic,    sizeof(magic));
+    io.read(&version,  sizeof(version));
+    io.read(&n_planes, sizeof(n_planes));
+    io.read(&n_rows,   sizeof(n_rows));
+
+    if (magic != RS_PLANE_MAGIC) {
+        throw std::runtime_error("mismatched recurrent plane trailer magic");
+    }
+    if (version != RS_PLANE_VERSION) {
+        throw std::runtime_error("mismatched recurrent plane trailer version");
+    }
+    if (n_planes == 0 || n_rows == 0) {
+        return;
+    }
+    if (n_planes != n_rs_seq) {
+        throw std::runtime_error("mismatched recurrent plane count");
+    }
+
+    const int32_t tail = dest_seq_id >= 0 && (size_t) dest_seq_id < cells.size() ? cells[dest_seq_id].tail : -1;
+    if (tail < 0 || cell_count == 0) {
+        throw std::runtime_error("recurrent plane trailer without a destination tail cell");
+    }
+
+    const uint32_t dst_row  = cells[tail].src >= 0 ? (uint32_t) cells[tail].src : (uint32_t) tail;
+    const uint32_t n_layer  = hparams.n_layer();
+
+    for (uint32_t p = 1; p <= n_planes; ++p) {
+        const uint32_t plane_off = p*size + dst_row;
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (r_l[il] != nullptr) {
+                int32_t  r_type_i_ref;
+                uint64_t r_size_row_ref;
+                io.read(&r_type_i_ref,   sizeof(r_type_i_ref));
+                io.read(&r_size_row_ref, sizeof(r_size_row_ref));
+
+                const int32_t  r_type_i   = (int32_t) r_l[il]->type;
+                const uint64_t r_size_row = ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+                if (r_type_i != r_type_i_ref || r_size_row != r_size_row_ref) {
+                    throw std::runtime_error("mismatched recurrent plane R tensor metadata");
+                }
+                io.read_tensor(r_l[il], (size_t) plane_off*r_size_row, r_size_row);
+            }
+
+            if (p_l[il] != nullptr) {
+                uint64_t p_size_row_ref;
+                io.read(&p_size_row_ref, sizeof(p_size_row_ref));
+
+                const uint64_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+                if (p_size_row != p_size_row_ref) {
+                    throw std::runtime_error("mismatched recurrent plane P tensor metadata");
+                }
+                io.read_tensor(p_l[il], (size_t) plane_off*p_size_row, p_size_row);
+            }
+        }
+
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (s_l[il] != nullptr) {
+                int32_t  s_type_i_ref;
+                uint64_t s_size_row_ref;
+                io.read(&s_type_i_ref,   sizeof(s_type_i_ref));
+                io.read(&s_size_row_ref, sizeof(s_size_row_ref));
+
+                const int32_t  s_type_i   = (int32_t) s_l[il]->type;
+                const uint64_t s_size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+                if (s_type_i != s_type_i_ref || s_size_row != s_size_row_ref) {
+                    throw std::runtime_error("mismatched recurrent plane S tensor metadata");
+                }
+                io.read_tensor(s_l[il], (size_t) plane_off*s_size_row, s_size_row);
+            }
+        }
     }
 }
 

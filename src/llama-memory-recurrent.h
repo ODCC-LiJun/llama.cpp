@@ -136,8 +136,14 @@ private:
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
 
+    // [TAG_RS_STATE_PLANES] the rollback snapshot planes 1..n_rs_seq are a separate,
+    // self-describing trailer, so the blob layout of an n_rs_seq == 0 context (the
+    // default) stays byte-identical to the pre-plane format.
+    void state_write_planes(llama_io_write_i & io, llama_seq_id seq_id) const;
+
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    void state_read_planes(llama_io_read_i & io, llama_seq_id dest_seq_id, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
