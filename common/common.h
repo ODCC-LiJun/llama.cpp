@@ -654,7 +654,7 @@ struct common_params {
     bool        kvo_xdtype = false;      // P6-B: dtype-agnostic pool, transcode on fetch
     std::string kvo_arch_policy = "auto"; // v3: auto | chunked | opaque | tiered | off
     int32_t     kvo_window_ttl = 180;     // v3: seconds, recurrent/SWA window state TTL
-    int32_t     kvo_replay_tokens = 128;  // v3: bounded replay window on window miss
+    int32_t     kvo_replay_tokens = 256;  // v3: bounded replay window on window miss (one chunk step)
     int32_t     kvo_snapshots = 4;        // v3.1.4: tail snapshots at the last K chunk boundaries
 
     // llama-connect params

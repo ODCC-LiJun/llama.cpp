@@ -3725,7 +3725,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_WINDOW_TTL"));
     add_opt(common_arg(
         {"--kv-replay-tokens"}, "N",
-        "tokens to replay when the tiered window state misses (default: 128, 0 = no replay)",
+        "tokens to replay when the tiered window state misses (default: 256 = one chunk\n"
+        "step; anything smaller cannot reach the previous chunk boundary, so every\n"
+        "candidate one chunk behind the attention hit falls back to a full prefill; 0 = no replay)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("--kv-replay-tokens must be >= 0");
