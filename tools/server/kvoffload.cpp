@@ -317,9 +317,14 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     // KVOF v3.1.4：这些架构升级为 opaque_direct（整序列 state blob 直取/直写，
     // 全程不碰 seq_cp），auto/opaque 策略下不再全量重算；显式 chunked/tiered
     // 仍然拒绝（二者本质上都需要局部 seq_cp）。
+    // KVOF v3.2.2: qwen4exp used to sit in this list. It no longer needs to:
+    // llama_memory_hybrid_idx::seq_cp now accepts a ranged copy of the attention
+    // cells together with their indexer keys, which is exactly what the tiered
+    // path does per chunk, and the recurrent tail still travels separately in the
+    // RECR_ONLY window state. The architectures left here reject the range one
+    // level down, either in their own seq_cp or in llama_kv_cache_dsv4's.
     static const char * kPartialSeqCpUnsafe[] = {
-        "glm5-next",   // llama_memory_hybrid_idx (DSA + KDA)
-        "qwen4exp",    // llama_memory_hybrid_idx (QSA indexer)
+        "glm5-next",   // llama_memory_hybrid_idx (DSA + KDA): KDA pool rows span the whole sequence
         "glm-dsa",     // llama_kv_cache_dsa (MLA + indexer)
         "deepseek32",  // llama_kv_cache_dsa
         "deepseek4",   // llama_kv_cache_dsv4

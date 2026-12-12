@@ -195,8 +195,22 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
-    // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
-    GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
+    // Whole-sequence copies move all three sub-caches. Ranged copies exist for the
+    // KV offload tiered path, which slices one chunk (i*C, (i+1)*C) out of a prefix
+    // by copying it into / out of the scratch sequence.
+    //
+    // The recurrent tail has no position interval: llama_memory_recurrent::seq_cp
+    // ignores p0/p1 and moves the whole tail. A ranged call therefore drags it
+    // along, which is only tolerable because the tiered path writes the recurrent
+    // state last, in a single RECR_ONLY pass after every attention chunk has been
+    // merged into the slot. A ranged copy is also the one shape that cannot cross
+    // streams - llama_kv_cache::seq_cp asserts a full buffer there - so it only
+    // ever runs on a unified cache, where the copy is a pure metadata hand-off.
+    //
+    // Callers that use a range for anything other than that export/import dance
+    // get a coherent attention+indexer copy but a recurrent tail taken from the
+    // source, which is what the old assertion existed to prevent.
+    const bool whole = p0 <= 0 && p1 < 0;
 
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
@@ -204,7 +218,10 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
         mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
         // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
-        mem_idx_stale_set(seq_id_dst, 0);
+        //
+        // a ranged copy only disturbs the groups that end inside [p0, p1), so
+        // everything before p0 keeps its layout and the rebuild can start at p0
+        mem_idx_stale_set(seq_id_dst, whole ? 0 : mem_idx_stale_pos(seq_id_dst, p0));
     }
 }
 
