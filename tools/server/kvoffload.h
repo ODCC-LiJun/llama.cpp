@@ -61,7 +61,7 @@ struct config {
     std::vector<uint8_t> fp;                  // model fingerprint (32 bytes)
     bool                 async_store  = true;  // background PUT of exported chunks
     bool                 prefetch     = true;  // overlap chunk fetch with chunk import
-    int                  fetch_workers = 1;    // parallel fetch connections (1 = serial)
+    int                  fetch_workers = 4;    // parallel fetch connections (1 = serial)
     bool                 compress     = true;  // ask the node to compress (off for opaque)
 
     // P6-B (cross-dtype pool): when on, the fingerprint stops depending on the KV

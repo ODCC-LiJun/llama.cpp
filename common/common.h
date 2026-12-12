@@ -650,7 +650,7 @@ struct common_params {
     int32_t     kvo_chunk_size = 256;    // chunk size in tokens
     bool        kvo_async_store = true;  // background upload of exported chunks
     bool        kvo_prefetch    = true;  // overlap chunk fetch with chunk import on restore
-    int32_t     kvo_fetch_workers = 1;   // parallel fetch connections (1 = serial pipeline)
+    int32_t     kvo_fetch_workers = 4;   // parallel fetch connections (1 = serial pipeline)
     bool        kvo_xdtype = false;      // P6-B: dtype-agnostic pool, transcode on fetch
     std::string kvo_arch_policy = "auto"; // v3: auto | chunked | opaque | tiered | off
     int32_t     kvo_window_ttl = 180;     // v3: seconds, recurrent/SWA window state TTL
