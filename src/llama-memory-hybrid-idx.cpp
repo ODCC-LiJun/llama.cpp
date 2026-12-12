@@ -210,8 +210,6 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
     // Callers that use a range for anything other than that export/import dance
     // get a coherent attention+indexer copy but a recurrent tail taken from the
     // source, which is what the old assertion existed to prevent.
-    const bool whole = p0 <= 0 && p1 < 0;
-
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
     if (mem_idx) {
@@ -219,9 +217,13 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
         // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
         //
-        // a ranged copy only disturbs the groups that end inside [p0, p1), so
-        // everything before p0 keeps its layout and the rebuild can start at p0
-        mem_idx_stale_set(seq_id_dst, whole ? 0 : mem_idx_stale_pos(seq_id_dst, p0));
+        // a ranged copy is stricter, not looser: it brings the rows for [p0, p1)
+        // only, but a pooled key describes a whole group and the exporter pooled
+        // over its entire prefix, so a group straddling p1 carries keys of tokens
+        // the destination never copied. Rebuild every pool from the raw rows -
+        // measured on Qwen4-35B-A3B, trusting the copied pools made a restored
+        // prefix answer differently from the same prefix prefilled from scratch.
+        mem_idx_stale_set(seq_id_dst, 0);
     }
 }
 
