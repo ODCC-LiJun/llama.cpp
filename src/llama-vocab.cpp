@@ -2573,7 +2573,13 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN2;
                 clean_spaces = false;
             } else if (
-                    tokenizer_pre == "qwen35") {
+                    tokenizer_pre == "qwen35" ||
+                    tokenizer_pre == "qwen4") {
+                // qwen4 ships tokenizer.ggml.pre = "qwen4". It is the same family
+                // as qwen35 and the split only differs if the tokenizer.json regex
+                // does; taking the qwen35 expression is the conservative choice -
+                // a mismatched split changes token boundaries, not correctness of
+                // the cache, and both sides of any comparison use this one table.
                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
                 clean_spaces = false;
             } else if (
