@@ -609,6 +609,20 @@ extern "C" {
     // that only restores correctly by accident.
     LLAMA_API bool llama_memory_has_recurrent(const struct llama_context * ctx);
 
+    // KVOF: number of valid spare rollback planes available for `seq_id`, i.e. how
+    // many tokens a partial seq_rm rollback may rewind right now and how many
+    // snapshot planes a whole-state export carries. For hybrid / hybrid-iswa this
+    // is the recurrent sub-cache (planes the last applied ubatch actually computed:
+    // m-1 for 1 <= m <= K, 0 when m > K; a pending rollback subtracts its base
+    // plane). For native llama_kv_cache_dsv4 (deepseek4 / deepseek41) it is the
+    // compressed-state depth (min(n_rs_seq, m), minus a pending rollback).
+    // Returns 0 for paged-only caches (dense / SWA), without --rs-snapshots, or
+    // after an ubatch whose snapshot slots were not all written.
+    // Note: native dsv4 still does not write history-plane aliases (the server's
+    // alias path requires llama_memory_has_recurrent()), so this is used there by
+    // the speculative-rollback guard only.
+    LLAMA_API uint32_t llama_memory_seq_rs_planes(const struct llama_context * ctx, llama_seq_id seq_id);
+
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 

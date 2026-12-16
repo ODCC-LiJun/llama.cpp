@@ -8,6 +8,7 @@
 #include "common.h"
 
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -531,11 +532,187 @@ struct case_rollback_after_restore : ctx_test {
     }
 };
 
+// [TAG_RS_STATE_PLANES] the rollback planes only hold states the last ubatch computed.
+// A ubatch of m tokens writes snapshot slots 0..m-1 when m <= K = n_rs_seq + 1, and
+// only slot 0 when m > K (chunked / MMA backends may skip the deeper slots). Deeper
+// planes keep states of a different position, so a rollback deeper than the last
+// ubatch wrote must be refused instead of silently reading stale data, and a blob
+// exported after a short ubatch carries only the still-valid planes and restores
+// exactly those.
+struct case_rollback_depth_guard : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "rollback-depth"; }
+
+    const char * description() const override {
+        return "rollback beyond the last ubatch's snapshot depth is refused; exported planes match";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        const auto make_rs_ctx = [&]() {
+            ctx_opts opts;
+            opts.n_seq_max = 1;
+            opts.n_rs_seq  = 8;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr ctx     = make_rs_ctx();
+        llama_context_ptr ctx_dst = make_rs_ctx();
+        if (!ctx || !ctx_dst) {
+            return case_result::fail();
+        }
+
+        const uint32_t n_rs_seq = llama_n_rs_seq(ctx.get());
+        if (n_rs_seq == 0) {
+            return case_result::skip("n_rs_seq is disabled");
+        }
+        const uint32_t K = n_rs_seq + 1;
+
+        // The snapshot contract differs by memory family:
+        //  - recurrent (Mamba/GDN): an m-token ubatch writes slots 0..m-1, so the
+        //    deepest valid rollback is m-1 tokens (slot m = state before the ubatch
+        //    is not kept);
+        //  - DSV4 compressed state: the ring keeps the pre-ubatch rows until the
+        //    persist copy, so plane m is the ubatch-boundary state and valid - the
+        //    deepest valid rollback is min(n_rs_seq, m).
+        char arch[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch, sizeof(arch));
+        const bool is_dsv4 = strcmp(arch, "deepseek4") == 0 || strcmp(arch, "deepseek41") == 0;
+        const auto valid_after = [&](uint32_t m) -> uint32_t {
+            return std::min<uint32_t>(n_rs_seq, is_dsv4 ? m : (m > 0 ? m - 1 : 0));
+        };
+
+        llama_memory_t mem     = llama_get_memory(ctx.get());
+        llama_memory_t mem_dst = llama_get_memory(ctx_dst.get());
+
+        // The conservative contract of ggml_gated_delta_net applies to the recurrent
+        // cache: an ubatch of m > K tokens only guarantees slot 0, so no partial
+        // rollback is valid until a later ubatch with m <= K writes its planes again.
+        // (DSV4's compressed ring keeps its boundary plane m instead and is checked
+        // separately below.)
+        if (!is_dsv4) {
+            llama_context_ptr ctx_over = make_rs_ctx();
+            if (!ctx_over) {
+                return case_result::fail();
+            }
+            if (!decode_gen(ctx_over.get(), n_vocab, 0, 0, (llama_pos) (K + 1))) {
+                TLOG_ERR("%s: failed to decode the K+1-token ubatch\n", __func__);
+                return case_result::fail();
+            }
+            llama_memory_t mem_over = llama_get_memory(ctx_over.get());
+            CTX_REQUIRE(llama_memory_seq_pos_max(mem_over, 0) == (llama_pos) K,
+                        "m > K ubatch did not advance to position K");
+            CTX_REQUIRE(!llama_memory_seq_rm(mem_over, 0, (llama_pos) K, -1),
+                    "a partial rollback was accepted after an m > K ubatch (reads an unwritten plane)");
+            CTX_REQUIRE(llama_memory_seq_pos_max(mem_over, 0) == (llama_pos) K,
+                    "a refused rollback after m > K moved the sequence position");
+        }
+
+        // one ubatch of K tokens fills every snapshot plane
+        if (!decode_gen(ctx.get(), n_vocab, 0, 0, (llama_pos) K)) {
+            TLOG_ERR("%s: failed to decode the K-token batch\n", __func__);
+            return case_result::fail();
+        }
+        // a 1-token ubatch leaves valid depth valid_after(1): one token past it is stale
+        if (!decode_gen(ctx.get(), n_vocab, 0, (llama_pos) K, (llama_pos) K + 1)) {
+            TLOG_ERR("%s: failed to decode the 1-token batch\n", __func__);
+            return case_result::fail();
+        }
+        {
+            const llama_pos pos_max = (llama_pos) K;
+            const uint32_t  bad_d   = valid_after(1) + 1;
+            const llama_pos bad_p0  = pos_max + 1 - (llama_pos) bad_d;
+            CTX_REQUIRE(!llama_memory_seq_rm(mem, 0, bad_p0, -1),
+                    "rollback past the last ubatch's snapshot depth was accepted (reads a stale plane)");
+            CTX_REQUIRE(llama_memory_seq_pos_max(mem, 0) == pos_max,
+                    "a refused rollback moved the sequence position");
+        }
+
+        // a 3-token ubatch raises the valid depth to valid_after(3)
+        if (!decode_gen(ctx.get(), n_vocab, 0, (llama_pos) K + 1, (llama_pos) K + 4)) {
+            TLOG_ERR("%s: failed to decode the 3-token batch\n", __func__);
+            return case_result::fail();
+        }
+        const llama_pos pos_max3 = (llama_pos) K + 3;
+        const uint32_t  bad_d3   = valid_after(3) + 1;
+        const llama_pos bad_p03  = pos_max3 + 1 - (llama_pos) bad_d3;
+        CTX_REQUIRE(!llama_memory_seq_rm(mem, 0, bad_p03, -1),
+                "rollback beyond the last ubatch's snapshot depth was accepted");
+        CTX_REQUIRE(llama_memory_seq_pos_max(mem, 0) == pos_max3,
+                "a refused rollback moved the sequence position");
+
+        // the blob exported here carries only the still-valid spare planes
+        std::vector<uint8_t> state;
+        if (!get_seq_state(ctx.get(), 0, 0, state) ||
+            !set_seq_state(ctx_dst.get(), 0, 0, state)) {
+            TLOG_ERR("%s: failed to export / restore the state\n", __func__);
+            return case_result::fail();
+        }
+        // the restored context refuses the same stale depth ...
+        CTX_REQUIRE(!llama_memory_seq_rm(mem_dst, 0, bad_p03, -1),
+                "the restored context accepted a rollback beyond its exported planes");
+        CTX_REQUIRE(llama_memory_seq_pos_max(mem_dst, 0) == pos_max3,
+                "a refused rollback moved the restored sequence position");
+
+        // The deepest valid depth differs by memory family: a restored dsv4 state
+        // exported after a 3-token ubatch still rolls back 3 tokens (m == 3 <= K),
+        // while the recurrent export only carries m-1 = 2 planes.
+        {
+            llama_context_ptr ctx_depth = make_rs_ctx();
+            if (!ctx_depth) {
+                return case_result::fail();
+            }
+            if (!set_seq_state(ctx_depth.get(), 0, 0, state)) {
+                TLOG_ERR("%s: failed to restore the state for the depth probe\n", __func__);
+                return case_result::fail();
+            }
+            const bool deep_ok = llama_memory_seq_rm(llama_get_memory(ctx_depth.get()), 0,
+                                                     pos_max3 + 1 - 3, -1);
+            CTX_REQUIRE(deep_ok == is_dsv4,
+                    std::string("3-token rollback depth after a 3-token ubatch was ") +
+                    (deep_ok ? "accepted" : "refused") + " for " + arch);
+        }
+
+        // ... and both roll back 2 tokens (a depth with a valid plane in both layouts)
+        CTX_REQUIRE(llama_memory_seq_rm(mem,     0, (llama_pos) K + 2, -1) &&
+                    llama_memory_seq_rm(mem_dst, 0, (llama_pos) K + 2, -1),
+                "rollback within the snapshot depth was refused");
+        CTX_REQUIRE(llama_memory_seq_pos_max(mem,     0) == (llama_pos) K + 1 &&
+                    llama_memory_seq_pos_max(mem_dst, 0) == (llama_pos) K + 1,
+                "the rollback did not land on the requested position");
+
+        // replaying the two tokens from the in-memory and from the restored plane is bit-identical
+        for (llama_pos pos = (llama_pos) K + 2; pos < (llama_pos) K + 4; ++pos) {
+            const llama_token tok = gen_token(n_vocab, 0, pos);
+            if (!decode_one(ctx.get(),     tok, pos) ||
+                !decode_one(ctx_dst.get(), tok, pos)) {
+                TLOG_ERR("%s: replay failed at position %d\n", __func__, (int) pos);
+                return case_result::fail();
+            }
+            const float * l_src = llama_get_logits_ith(ctx.get(), 0);
+            const float * l_dst = llama_get_logits_ith(ctx_dst.get(), 0);
+            if (l_src == nullptr || l_dst == nullptr) {
+                TLOG_ERR("%s: missing replay logits at position %d\n", __func__, (int) pos);
+                return case_result::fail();
+            }
+            const logits_diff diff = compare_logits(l_src, l_dst, n_vocab);
+            CTX_REQUIRE(diff.nmse() <= 0.0,
+                    "replay logits mismatch at position " + std::to_string(pos));
+        }
+
+        TLOG_INF("%s: rollback guard held and restored planes replayed exactly\n", __func__);
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
     cases.push_back(std::make_unique<case_rollback>());
     cases.push_back(std::make_unique<case_rollback_after_restore>());
+    cases.push_back(std::make_unique<case_rollback_depth_guard>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
 

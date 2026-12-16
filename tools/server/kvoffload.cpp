@@ -462,7 +462,7 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     // The suffix is applied per-key below (tier_fp()), not to g_cfg.fp, so the
     // legacy chunked/opaque pools keep their exact v1/v2 keys.
     g_cfg.window_ttl      = 180;
-    g_cfg.replay_tokens   = 128;
+    g_cfg.replay_tokens   = 256;
     g_cfg.window_ram_only = true;
     g_cfg.has_recurrent   = has_recurrent;
 
@@ -555,7 +555,14 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         // than chunked ones; a separate keyspace keeps the two pools from ever
         // being mistaken for each other. Chunked keeps the v1 string verbatim so
         // every existing store stays valid.
-        (m == mode::opaque ? "|opaque" : "");
+        (m == mode::opaque ? "|opaque" : "") +
+        // KVOF v3.2.0/v3.2.2: blobs written with --rs-snapshots > 0 carry the
+        // RSPL / DSPL plane trailer; without it a context that expects the trailer
+        // (or the reverse) cannot parse the blob. Keep those objects in their own
+        // keyspace so an rs=0 store entry never shadows an rs>0 export for good.
+        // The count N is deliberately not in the key: a blob carrying fewer valid
+        // planes than the reader's N restores cleanly (rs_valid = planes carried).
+        (n_rs_seq > 0 ? "|rsplanes" : "");
 
     sha256_ctx ctx;
     sha256_init(ctx);
@@ -772,7 +779,9 @@ std::vector<probe> probe_keys(const std::vector<llama_token> & tokens, int chunk
 // (the engine's own rollout path uses exactly those planes, see
 // src/llama-memory-recurrent.cpp [TAG_RS_STATE_PLANES]).
 //
-// So exporting now also writes N tiny alias objects at the prefix lengths n-1 .. n-N.
+// So exporting writes one tiny alias object per *valid* plane (at most N, and only
+// the planes the exporting ubatch actually computed) at the prefix lengths
+// n-1 .. n-valid_d. See src/llama-memory-recurrent.cpp note_ubatch / seq_rs_planes.
 // Each alias is a pointer, not a copy: {parent key, plane d, parent length}. A request
 // whose prompt diverges from the parent at n-d probes length n-d, hits the alias,
 // fetches the parent blob once, restores it and then rewinds d tokens - the state at
@@ -926,34 +935,41 @@ bool lookup_alias(const std::vector<probe> & probes, int max_d, int & best_len, 
         return false;
     }
 
-    // longest prefix wins: it replays the fewest tokens
-    int best_idx = -1;
+    // Longest prefix wins, but a stale/invalid alias (missing parent blob,
+    // malformed pointer, plane deeper than this context can roll back) must not
+    // hide a shorter still-valid candidate: validate candidates in descending
+    // length order until one passes.
+    std::vector<int> cand;
+    cand.reserve(hits.size());
     for (int idx : hits) {
-        if (idx >= 0 && idx < (int) lens.size() && (best_idx < 0 || lens[idx] > lens[best_idx])) {
-            best_idx = idx;
+        if (idx >= 0 && idx < (int) lens.size() &&
+            std::find(cand.begin(), cand.end(), idx) == cand.end()) {
+            cand.push_back(idx);
         }
     }
-    if (best_idx < 0) {
-        return false;
-    }
+    std::sort(cand.begin(), cand.end(), [&](int a, int b) { return lens[a] > lens[b]; });
 
-    const std::string key = alias_key(probes[lens[best_idx] - 1].key);
-    std::vector<uint8_t> blob;
-    if (!fetch_chunk(key, blob) || !parse_alias(blob, ref)) {
-        return false;
+    for (int idx : cand) {
+        const std::string key = alias_key(probes[lens[idx] - 1].key);
+        std::vector<uint8_t> blob;
+        kvo::alias_ref cand_ref;
+        if (!fetch_chunk(key, blob) || !parse_alias(blob, cand_ref)) {
+            continue;
+        }
+        if (cand_ref.n_parent != lens[idx] + cand_ref.plane) {
+            continue;
+        }
+        // a plane this context does not have would require a wider blob layout than the
+        // one this build writes; the state load would fail anyway, but refuse it here so
+        // the caller falls back to other candidates instead of a doomed fetch
+        if (cand_ref.plane > max_d) {
+            continue;
+        }
+        ref = cand_ref;
+        best_len = lens[idx];
+        return true;
     }
-    if (ref.n_parent != lens[best_idx] + ref.plane) {
-        return false;
-    }
-    // a plane this context does not have would require a wider blob layout than the
-    // one this build writes; the state load would fail anyway, but refuse it here so
-    // the caller falls back to other candidates instead of a doomed fetch
-    if (ref.plane > max_d) {
-        return false;
-    }
-
-    best_len = lens[best_idx];
-    return true;
+    return false;
 }
 
 bool lookup_longest(const std::vector<std::string> & keys, int & longest) {

@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
@@ -346,6 +347,17 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // split_equal requires n_ubatch > n_rs_seq + 1 (n_keep_tail = n_rs_seq + 1).
+    // common_params already raised n_batch/n_ubatch, but causal attention caps
+    // them to n_ctx; clamp the requested snapshot depth when the context itself
+    // cannot hold the required tail margin, instead of aborting on the first batch.
+    if (cparams.n_rs_seq > 0 && cparams.n_ubatch <= cparams.n_rs_seq + 1) {
+        const uint32_t clamped = cparams.n_ubatch > 2 ? cparams.n_ubatch - 2 : 0;
+        LLAMA_LOG_WARN("%s: n_rs_seq=%u cannot fit n_ubatch=%u (needs > n_rs_seq+1); clamping to %u\n",
+                       __func__, cparams.n_rs_seq, cparams.n_ubatch, clamped);
+        cparams.n_rs_seq = clamped;
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -1012,6 +1024,31 @@ bool llama_memory_has_recurrent(const llama_context * ctx) {
     const auto * mem = ctx->get_memory();
     return dynamic_cast<const llama_memory_hybrid *>(mem) != nullptr
         || dynamic_cast<const llama_memory_hybrid_iswa *>(mem) != nullptr;
+}
+
+// KVOF v3.2.0: number of spare rollback planes a whole-state export of seq_id carries
+// right now (the RSPL/DSPL trailer's n_planes). Only that many tokens can be rewound
+// through a partial seq_rm: deeper planes in the recurrent cache were not written by
+// the last ubatch and hold states of a different position. Callers that use a restored
+// state for a history-plane alias (kvo_store_whole_and_aliases) must not point an alias
+// at a plane beyond this, and a restore can rely on this to reject such an alias.
+uint32_t llama_memory_seq_rs_planes(const llama_context * ctx, llama_seq_id seq_id) {
+    if (ctx == nullptr) {
+        return 0;
+    }
+    const auto * mem = ctx->get_memory();
+    if (const auto * hy = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        const auto * recr = hy->get_mem_recr();
+        return recr != nullptr ? recr->seq_rs_planes(seq_id) : 0;
+    }
+    if (const auto * hw = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+        const auto * recr = hw->get_mem_recr();
+        return recr != nullptr ? recr->seq_rs_planes(seq_id) : 0;
+    }
+    if (const auto * dv = dynamic_cast<const llama_kv_cache_dsv4 *>(mem)) {
+        return dv->seq_rs_planes(seq_id);
+    }
+    return 0;
 }
 
 bool llama_context::memory_update(bool optimize) {
@@ -2094,7 +2131,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                // The failed ubatch may already have advanced rs_valid (it is
+                // recorded when the batch is applied, before graph execution), so
+                // a partial rollback of [pos_min, +inf) can succeed on dsv4 while
+                // pointing rs_idx at a plane the failed ubatch never wrote. Drop
+                // the whole sequence: this only runs on a failed/aborted graph and
+                // guarantees no rollback can target unwritten planes.
+                memory->seq_rm(s, 0, -1);
             }
 
             switch (status) {

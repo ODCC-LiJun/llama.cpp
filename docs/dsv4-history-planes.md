@@ -1,8 +1,16 @@
-# DSV4 / DSA 类架构：历史平面导出与有界重放回滚
+# 历史平面导出与有界回滚（recurrent / DSV4 轨迹）
 
-状态：KVOF v3.2.1（`9723d5a` 平面随状态落盘 + `d134e3f` 别名导出与回滚恢复）
-构建：`build-dsv4-cpu`，`-DGGML_CUDA=OFF -DHF_ENABLED=OFF -DBUILD_UI=OFF`
-验证模型：`E:/models.lmstudio/micro-qwen4exp/micro-qwen4exp-bpe.gguf`（hybrid：attention + recurrent）
+状态：合并分支 `kv-offload-v2`（v3.2.2 合并 `kvof/dsv4-hist`，解除 v3.1.5 的
+`--rs-snapshots` 导出禁令）。实现文件：`src/llama-memory-recurrent.*`、
+`src/llama-kv-cache-dsv4.*`、`src/models/delta-net-base.cpp`、
+`ggml/src/ggml-cuda/ggml-cuda.cu`、`tools/server/server-context.cpp`、
+`tools/server/kvoffload.*`。
+
+验证环境：
+- 单元测试：1.25（CUDA，RTX 4090 D 48G，Linux）`test-llama-context --models ... -j 4`
+  → **137 passed, 0 failed**；本机 CPU → 135 passed, 2 skipped, 0 failed。
+- 端到端夹具：`micro-qwen4exp-bpe.gguf`（hybrid：attention + recurrent）。
+- 真实模型：`Qwen4-35B-A3B-Q4_K_M.gguf`（`qwen4exp`，CUDA MMA 路径）。
 
 ---
 
@@ -10,90 +18,105 @@
 
 | 能力 | 状态 | 证据 |
 | --- | --- | --- |
-| 把 (1+N) 个历史平面写进 seq state blob | 可做，已实现 | `RSPL` / `DSPL` trailer，§2.2 |
-| 跨进程导出全部平面 + 当前平面 | 可做，已实测 | 8 个平面，`9723d5a` |
-| 恢复到"某个历史位置"并只重放尾部 | 可做，已实测 | 别名命中 1013 → 重放 14 token；整块命中 1018 → 重放 2 token |
-| 零重放（0 token） | **做不到** | 见 §6.1：下界是 n−L，L 只能是导出时的某个长度 |
+| 把 (1+N) 个历史平面写进 seq state blob | 已实现 | `RSPL` / `DSPL` trailer，§2.2 |
+| 跨进程导出全部**有效**平面 + 当前平面 | 已实测 | 母线 micro 导 3/8 平面（Qwen4 导 3/8），§5 |
+| 回滚深度 ≤ 有效平面深度时别名命中，只重放尾部 | 已实测 | C 命中 1283 → 重放 3 token；Qwen4 命中 1289 → 重放 1 token |
+| 回滚深度 > 有效平面深度 | 不写别名，安全退化 | B（delta 6 > 3）走 tiered window 恢复 1280，重放 6；无陈旧平面被读 |
+| 零重放（0 token） | **做不到** | §6.1：下界是 n−L，恢复只能落在导出时写过的平面上 |
 
-一句话：**历史平面可以导、可以恢复、可以跨进程；但"复用"的最小代价是重放 n−L 个尾部 token，实测 2（整块命中）/ 14（别名命中），不是 0。**
+一句话：**历史平面可以导、可以恢复、可以跨进程；但只有导出那一批 ubatch 实际算出的
+平面是有效的（valid depth）。别名只写到有效深度，更深的回退交给 tiered 有界重放，
+绝不会读到未初始化/陈旧的平面。**
 
 ---
 
-## 1. 背景：为什么 dsv4/dsa 只能走"整段状态"
+## 1. 背景
 
-KVOF v3 的三条既有路径在 DSV4/DSA 上都不成立：
+KVOF v3 的三条既有路径在 DSV4/DSA 类架构上不成立（`seq_cp` 不支持任意区间、
+per-seq stream、state 读取是 replace 语义），因此 v3.1.4 起对它们使用 **direct opaque**：
+DONE_PROMPT 时 `state_get(slot.id, flags=0)` 导出整段状态，恢复时
+`state_set(slot.id, "whole", blob)`。代价是只认导出时的长度，prompt 多一个 token 就整段作废。
 
-1. **chunked / tiered**：需要 `seq_cp` 在任意区间上工作。`llama_kv_cache_dsv4::seq_rm` 只支持整段
-   （`src/llama-kv-cache-dsv4.cpp:1676`），dsa / hybrid_idx 明确拒绝 partial `seq_cp`
-   （`partial_seq_cp_safe == false`）。tiered 的"按 chunk 合并"无法实现。
-2. **per-seq stream**：DSV4 强制每个 seq 一个 stream，跨 stream 的拷贝被推迟/禁止，
-   逐个 chunk 的 `seq_cp(reserved → slot)` 会写错 stream。
-3. **状态读取是 replace 语义**：`state_read` 内部先 `seq_rm(dest, -1, -1)` 再写，
-   无法"只导入一段"。
-
-所以唯一可用的是 v3.1.4 的 **direct opaque**：prompt 结束（DONE_PROMPT）时
-`state_get(slot.id, flags=0)` 导出整段状态，恢复时 `state_set(slot.id, "whole", blob)`。
-代价是它只知道"导出时那个长度"的状态：prompt 只要多一个 token 就整段作废。
-
-`--rs-snapshots N` 改变的就是这一点：它让上下文保留 (1+N) 份平面，其中平面 d 就是
-"末尾往前 d 个 token"的状态。历史平面导出/恢复就是把这份信息搬进 blob、搬出 blob。
+`--rs-snapshots N` 让上下文（recurrent 子缓存 / dsv4 压缩态）保留 `(1+N)` 份平面：
+平面 d 是"末尾往前 d 个 token"的状态。v3.1.5 曾因"平面号不在 blob 里、blob 只带平面 0"
+而拒绝 `--rs-snapshots > 0` 的导出；v3.2.0 把平面写进 blob 后解除了该限制。
 
 ---
 
 ## 2. 数据结构
 
-### 2.1 上下文内的 (1+N) 平面
+### 2.1 上下文内的 (1+N) 平面与有效深度
 
-**recurrent 子缓存**（`src/llama-memory-recurrent.cpp`）
+**recurrent 子缓存**（`src/llama-memory-recurrent.h/.cpp`）
 
-- 每个 seq 一个 tail cell；R/P/S 三组张量的第 2 维是平面，布局为 `(1 + n_rs_seq)`：
-  `plane_off = p*size + src_row`（`state_write_planes`，`:889-937`）。
-- plane 0 是当前状态；plane d 是最后一个 ubatch 结束位置往前 d 个 token 的状态。
-- `seq_rm(seq, p0, -1)` 在 `0 < p0 <= cell.pos` 且 `rollback = cell.pos - p0 + 1 <= n_rs_seq`
-  时设置 `rs_idx[seq] = d` 并前移 `cell.pos`（`:198-216`）。这个回滚是**单次使用**的：
-  下一次 ubatch 的图把平面 d 搬到当前平面后 `rs_idx` 归零。
+- 每个 seq 一个 tail cell；R/P/S 三组张量第 2 维是平面，布局 `(1 + n_rs_seq)`：
+  `plane_off = p*size + src_row`。
+- plane 0 是当前状态；plane d 是末尾往前 d 个 token 的状态。
+- 每个 seq 记录：
+  - `rs_idx[seq]`：待消费的回滚平面号（单次使用：`state_read` 置 0，下一个 ubatch 的
+    `s_copy` / `reset_rs_idx_for_ubatches` 消费后也归 0）；
+  - `rs_valid[seq]`：最近一个 ubatch 实际写入的平面数（有效深度）。
+- 有效深度公式（`note_ubatch`）：
+  ```
+  K = n_rs_seq + 1
+  valid = (1 <= m <= K) ? m - 1 : 0        // m = 本 ubatch 中该 seq 的 token 数
+  seq_rs_planes(seq) = (rs_valid[seq] > rs_idx[seq])
+                       ? min(n_rs_seq, rs_valid[seq] - rs_idx[seq]) : 0
+  ```
+- 为什么不是 `m-1` 无条件成立：`ggml_gated_delta_net` 的快照契约（`ggml/include/ggml.h`）
+  只保证 `m <= K` 时写满 slot 0..m-1；`m > K` 时只保证 slot 0，chunked/MMA 后端
+  不写 slot 1..K-1。实现里 `src/models/delta-net-base.cpp::build_recurrent_attn` 与
+  `ggml/src/ggml-cuda/ggml-cuda.cu::ggml_cuda_try_gdn_cache_fusion` 都按
+  `n_written = m > K ? 1 : min(m, K)` 做 scatter，避免把未初始化 slot 搬进 cache。
 
-**DSV4 压缩态**（`src/llama-kv-cache-dsv4.cpp`）
+**DSV4 压缩态**（`src/llama-kv-cache-dsv4.h/.cpp`）
 
-- `llama_dsv4_comp_state` 的 kv/score 张量是 3 维 `(..., n_stream*(1+n_rs_seq))`，
-  plane p 的 stream 索引是 `p*n_stream + s0 + s`。`seq_rm` 把 p0 按 ratio 折算到行号
-  （`:1676-1693`）。
+- `llama_dsv4_comp_state` 的张量第 3 维为 `n_stream*(1+n_rs_seq)`，plane p 的 stream
+  索引是 `p*n_stream + s0 + s`。
+- 同样维护 `rs_idx` / `rs_valid`；`note_ubatch` 累加每 seq token 数后
+  `rs_valid[seq] = min(n_rs_seq, n_tok[seq])`（DSV4 平面 m 就是"处理到第 m 个 token"的
+  边界态，有效深度即 `min(N, m)`）。
+- `seq_rm` 局部回滚守卫：`rollback > seq_rs_planes(seq)` 或 `rs_idx[seq] != 0` 时返回 false。
+
+**公开查询 API**：`llama_memory_seq_rs_planes(ctx, seq)`（`include/llama.h`，
+`src/llama-context.cpp`）。对 hybrid / hybrid_iswa 的 recurrent 子缓存返回其有效回滚深度；
+对 native `llama_kv_cache_dsv4` 返回压缩态有效深度（`min(n_rs_seq, m) - pending base`）；
+纯 paged 缓存（dense/SWA）或未开 `--rs-snapshots` 返回 0。native dsv4 仍不写别名（见 §6.4），
+该返回值用于 spec 回滚守卫等直接 API 调用者。
 
 ### 2.2 blob 布局
 
-在原有的 opaque blob 之后**追加**两段 trailer，`n_rs_seq == 0` 时一个字节都不写，
-因此默认配置的 blob 与旧格式字节一致、旧 blob 仍可恢复。
+在原有 opaque blob 之后**追加**两段 trailer；`n_rs_seq == 0` 时不写任何字节，
+默认配置的 blob 与旧格式字节一致、旧 blob 仍可恢复。
 
 ```
 +----------------------------------------+
 | 既有 opaque 数据（layer / stream ...） |
 +----------------------------------------+
 | 'RSPL' | ver | n_planes | n_rows       |   recurrent 平面 trailer
-|   p=1..n_planes:                        |
-|     每层: r_type, r_row, r[p]           |
-|           p_row,          p[p]           |
-|     每层: s_type, s_row, s[p]           |
+|   p=1..n_planes: 每层 r_type,r_row,r[p]; s_type,s_row,s[p] |
 +----------------------------------------+
-| 'DSPL' | ver | n_rs_seq | ns            |   DSV4 压缩态平面 trailer
-|   p=1..n_rs_seq:                        |
-|     每层: il, kv[p], score[p]           |
+| 'DSPL' | ver | n_planes | ns          |   DSV4 压缩态平面 trailer
+|   p=1..n_planes: 每层 il, kv[p], score[p] |
 +----------------------------------------+
 ```
 
-- `RSPL = 0x4C505352` v1（`src/llama-memory-recurrent.cpp:886-887`）：`n_planes = n_rs_seq`，
-  `n_rows = 1`（只写 tail cell 一行），每个平面写该 cell 在平面 p 上的 R/P/S 行。
-  读取端校验 magic/version、`n_planes == n_rs_seq`、cell 存在、每行的 type/row_size
-  （`state_read_planes`），并写回 `plane_off = p*size + dst_row`。
-- `DSPL = 0x4C505344` v1（`src/llama-kv-cache-dsv4.cpp:1166-1187`）：`n_rs_seq`、`ns`，
-  逐平面逐层写 `il / kv / score`；读取端校验平面数与 `ns` 一致，任一不符抛异常
-  （干净失败 → 上层重算，不会 ABORT）。
-
-写入位置：`llama_memory_recurrent::state_write` 在主段之后调用 `state_write_planes`
-（`:864-866`），只在 `n_rs_seq > 0` 时；dsv4 压缩态同理。
+- `RSPL = 0x4C505352` v2（`llama-memory-recurrent.cpp`）：`state_write_planes` 导出
+  `n_planes = seq_rs_planes(seq)`（而不是无条件 `n_rs_seq`），只写有效平面。写入顺序是
+  每个平面 p 先写全部层的 R 行（`r_type,r_row,r[p]`；若该层有 P 则只有 `p_row,p[row]`，
+  无 type），再写全部层的 S 行（`s_type,s_row,s[p]`）。
+- `DSPL = 0x4C505344` v2（`llama-kv-cache-dsv4.cpp`）：头部第三字段是实际携带的
+  `n_planes`（`<= n_rs_seq`），随后是 `ns`；读取端要求 `n_planes <= n_rs_seq` 且
+  `ns` 一致。`seq_id < 0`（整缓存）时 `n_planes` 对有 cell 的 seq 取最小值（全空为 0）。
+- 两者 version 均从 v1 升到 v2：v1 写入端会打包未写满的槽位（duplicate/stale 行），
+  v2 读取端直接拒绝 v1 blob（干净失败 → 全量重算），避免回滚进垃圾平面。
+- `state_read_planes` 返回实际读到的 `n_planes`；`n_planes > n_rs_seq` 抛异常（干净失败）。
+- `state_read` 成功后 `set_rs_idx(seq, 0); rs_valid[seq] = n_valid`；异常时 `state_clear`
+  后 rethrow。DSV4 `state_read` 也捕获异常并清空本次可能触碰的 raw/压缩行与状态后 rethrow。
 
 ### 2.3 别名对象（短前缀指针）
 
-`tools/server/kvoffload.h` / `.cpp`，`KVOA = 0x414F564B` v1，固定 80 字节：
+`tools/server/kvoffload.h/.cpp`，`KVOA = 0x414F564B` v1，固定 80 字节：
 
 ```
 offset 0  : magic 'KVOA'
@@ -103,191 +126,208 @@ offset 12 : n_parent（父 blob 的 token 数）
 offset 16 : 64 字节 hex 父键
 ```
 
-- 别名键 = `sha256("kvof-alias-v1|" + 前缀链哈希)`，带域分离，永远不会和同长度的
-  整段对象键冲突。
+- 别名键 = `sha256("kvof-alias-v1|" + 前缀链哈希)`，带域分离，不与同长度整段对象冲突。
 - 语义：`alias[L] = { parent: blob@(L+d), plane: d }`，即"父 blob 的平面 d 就是
   tokens[0, L) 的状态"。
-- 写别名只发 80 字节的 PUT，父 blob 不重复上传。
 
 ---
 
 ## 3. 导出流程
 
-`tools/server/server-context.cpp:4435-4456`：
+入口：`tools/server/server-context.cpp::kvo_store_whole_and_aliases`。
 
-1. prompt 处理完，`state_get(slot.id, flags=0)` 得到整段 blob（其中已含全部平面）。
-2. 存为整段对象，键 = `tokens[0, n)` 的链哈希。
-3. 若 `rs_snapshots > 0 && has_recurrent`：对 `d = 1..N` 写别名，前缀长度 `n-d`，
-   要求 `n-d >= chunk_size`（太短的前缀没有复用价值，且会污染键空间）。
-   日志：`exported N history-plane aliases for prefixes n-N..n-1`。
+1. 计算有效深度：
+   `valid_d = (rs_snapshots > 0 && has_recurrent) ? min(N, llama_memory_seq_rs_planes(ctx_tgt, slot.id)) : 0`。
+2. 父 blob 同步落库（若随后要写别名，即使 `async_store` 开着也强制同步，保证顺序）。
+3. 仅当 `valid_d > 0`：对 `d = 1..valid_d` 写别名（前缀长度 `n - d`，要求 `>= chunk_size`），
+   日志：`exported N history-plane aliases for prefixes n-N..n-1 (valid planes V/R)`。
+   比 `valid_d` 更深的平面不在别名里。
 
-门控说明：
+两条调用路径：
 
-- 别名只在 **hybrid（attention + recurrent）** 上写。纯 dsv4 缓存（deepseek4 / deepseek41）
-  的压缩 KV 行按 ratio 分块量化，尾部回滚若跨块边界会留下过期块（引擎已知限制），
-  因此 dsv4 只保留"整段 + 平面 trailer"，不发布别名。
-- `rs_snapshots` 来自 `llama_n_rs_seq(ctx_tgt)`，与 blob 里是否带 trailer 用的是同一个值，
-  导出/恢复两侧不一致时会在读取端干净失败而不是读错数据。
+- `kvo_export_opaque_direct`：`opaque_direct` 架构（native dsv4/dsa 等；qwen4exp 已改走
+  tiered）在 DONE_PROMPT 时整段导出（native dsv4 的 `has_recurrent == false` → `valid_d = 0`，
+  只写父 blob，无别名）。
+- `kvo_export_history_tiered`：tiered 路径的 hybrid 模型（`history_planes_active()` =
+  `enabled && rs_snapshots > 0 && has_recurrent && n_swa_model == 0`）在 prompt 边界导出
+  whole + 别名；tiered 的 attn chunk / window 对象照常写（`kvo_export_tiered_attn_chunks`
+  / `kvo_export_tiered_window`）。
+- SWA hybrid 被排除：v3.1.5 实测 SWA alive-cell 布局取决于导出 prompt，whole-state
+  恢复会复现导出侧布局而非 fresh baseline 的布局。
 
 ---
 
 ## 4. 恢复流程
 
-`tools/server/server-context.cpp:3614-3700`：
+### 4.1 opaque / direct 路径（`kvo_restore_opaque`）
 
-1. `lookup_any(probes, L)` 找整段对象（probes 覆盖每个前缀长度）。
-2. `lookup_alias(probes, N, L_alias, ref)` 找别名，取两者中**更长**的 L（重放更少）。
-   - 别名校验：`ref.n_parent == L + ref.plane`、`ref.plane <= N`，不满足直接放弃该候选。
-3. `fetch_chunk(parent_key)` 取父 blob。
-4. 直接路径 `state_set(slot.ctx_tgt, slot.id, "whole", blob)`——replace 语义，落到的就是
-   父状态的位置 `n_parent`。
-5. 别名路径再执行 `llama_memory_seq_rm(mem, slot.id, L, -1)`：把 `rs_idx` 置为 `d`，
-   下一个 ubatch 的图把平面 d 搬成当前平面。这一步是精确的，因为 blob 里带了全部平面；
-   `rs_snapshots == 0` 时永远走不到这里。
-   日志：`history-plane alias hit at L/n tokens (parent n_parent, rollback d, ...)`。
-6. 只 prefill `tokens[L, n)` 这一段尾部。
+1. `lookup_any(probes, L)` 找整段对象；`lookup_alias(probes, N, alias_len, ref)` 找别名
+   （仅 `opaque_direct && rs_snapshots > 0 && has_recurrent`；legacy whole-prefix opaque
+   不写别名也不查别名），取更长者。
+2. `fetch_chunk(parent_key)` + `state_set(slot.ctx_tgt, slot.id, "whole", blob)`。
+3. 别名路径：`seq_rm(slot.id, L, -1)` → `rs_idx` 置为 d，下一个 ubatch 把平面 d 搬成当前平面。
+
+### 4.2 tiered hybrid 路径（`kvo_restore_history_plane`，在 `kvo_restore_tiered` 之前）
+
+1. 同样的 whole / alias 查找，取更长者。
+2. `state_set` 后，若是别名：
+   ```
+   avail  = llama_memory_seq_rs_planes(slot.ctx_tgt, slot.id);
+   rolled = alias.plane <= (int) avail && llama_memory_seq_rm(mem, slot.id, L, -1);
+   ```
+   失败时日志 `history-plane rollback to %d refused (%d valid planes in blob), recomputing`
+   清空 seq 并返回 0：`kvo_restore_prefix` 对 `hr >= 0` 直接返回，因此是**全量重算**
+   （不会继续尝试 tiered restore）。fetch 失败时内存尚未修改，返回 -1 交给
+   tiered restore / 原 in-process 前缀处理。
+3. 校验 `pos_max + 1 == L`，然后把 `slot.prompt` 截断到 L，只 prefill 尾部 `tokens[L, n)`。
 
 失败/异常路径：
 
-- 回滚被拒（`seq_rm` 返回 false）→ `history-plane rollback to L refused, recomputing` →
-  清空并整段重算，不 ABORT。
-- blob 损坏 / trailer 不符 → 读取端抛异常，`opaque direct state write failed, recomputing`，
-  整段重算，输出与全量 prefill 一致（场景 3 实测 identical）。
+- 回滚被拒 / 平面数不符 / blob 损坏 → 清空该 seq 并重算，不 ABORT；
+- `--rs-snapshots 0` 读到带 trailer 的 blob 或不带 trailer 的配置不符 → 干净失败。
 
 ---
 
-## 5. 实测数据（micro-qwen4exp，CPU，`--rs-snapshots 8`）
+## 5. 实测数据
 
-prompt：A = 1018 token（导出），A2 = A + "17"（1020），B = 与 A 共享 1013 token 后接不同尾部（1027）。
+### 5.1 1.25 CUDA，micro-qwen4exp-bpe（`tests/kvof/dsv4-history-planes.py`）
 
-| 场景 | 命中 | 恢复位置 L | 重放 token | prompt_ms | wall |
-| --- | --- | --- | --- | --- | --- |
-| 全量基线 A2（无存储） | — | — | 1020 | 2 060 ms | — |
-| 全量基线 B（无存储） | — | — | 1027 | 2 170 ms | — |
-| 场景 2：A2 整块命中 | `opaque hit at 1018/1020` | 1018 | **2** | 735 ms | 2.31 s |
-| 场景 1：B 别名命中 | `history-plane alias hit at 1013/1027 (parent 1018, rollback 5)` | 1013 | **14** | 946 ms | 2.82 s |
-| 场景 3：损坏 blob | 无 | 0 | 1020 | — | — |
-| 对照：`--rs-snapshots 0` | 无（blob 不带平面） | 0 | 1020 | — | — |
+`base = PARA*4 + "X"*48 = 1280` token；A = base + `"答："`（1286），
+A2 = A + `"17"`（1288），B = base + `"问："`（1286，LCP(A,B)=1280，delta 6），
+C = base + `"答。"`（1286，LCP(A,C)=1283，delta 3）。`--rs-snapshots 8`，chunk 256。
 
-- 场景 3 输出与全量 prefill **完全一致**（`text_matches_gold: true`），日志无 ABORT。
-- 场景 1/2 的贪心文本与基线不同，但首 token 的 top-3 logprob 完全一致
-  （`same_top1: true`，`dlogp_max: 0.0`，verdict `match`）。原因见 §6.4：dummy 模型的
-  logits 近似均匀（top-3 都是 −10.3972），不同 ubatch 切分下 argmax 合法漂移。
-  这是测试夹具的性质，不是恢复错误。
+| 场景 | 命中 / 日志 | 恢复位置 | 重放 prompt_n | 参考匹配 |
+| --- | --- | --- | --- | --- |
+| 导出 A（尾批 m=4） | `exported 3 history-plane aliases for prefixes 1283..1285 (valid planes 3/8)` | — | — | — |
+| 整块 A2 | whole hit at 1286 | 1286 | 2 | `dlogp_max = 0.0` match |
+| C（delta 3 = 有效深度） | `alias hit at 1283/1286 (parent 1286, rollback 3)` | 1283 | 3 | `dlogp_max = 0.0` match（对照冷 prefill C） |
+| B（delta 6 > 有效深度） | 无别名，无 rollback refused；tiered restore 到 1280 | 1280 | 6 | `dlogp_max = 0.0` match（同形冷 prefill B） |
+| 损坏 blob / `--rs-snapshots 0` 对照 | 干净失败 / 重算 | — | — | identical |
 
-放大倍数（同一 prompt：A = 1018 token，`--chunk 128`）：
+**关键点**：B 不读任何陈旧平面——别名只写到有效深度 3，delta 6 的别名根本不存在；
+恢复走 tiered window 回退到 1280，与冷 prefill B 逐 logprob 一致。
 
-| 配置 | 存储字节 | 相对基线 | 每平面开销 |
-| --- | --- | --- | --- |
-| `--rs-snapshots 0`（无平面） | 10,558,584（10.1 MiB） | 1.00× | — |
-| `--rs-snapshots 8`（父 blob + 8 别名） | 32,089,608（30.6 MiB） | **3.04×** | ≈ 2.69 MB |
+### 5.2 1.25 CUDA，Qwen4-35B-A3B-Q4_K_M（`tests/kvof/qwen4-rs-snapshots.py`）
 
-- 别名 8×80 B = 640 B 可忽略，放大全部来自 blob 内的 8 个历史平面：
-  `(32,089,608 − 640 − 10,558,584) / 8 ≈ 2.69 MB / 平面`。
-- 也就是说这个模型上一份可回退状态的成本约等于 0.25 个 base blob；N 与放大近似线性。
+`--kv-unified -np 2 --rs-snapshots 8 --ngl 999 --kv-chunk-size 256 --kv-replay-tokens 256`；
+`base = PARA*18 + "X"*448 = 1280`，prompt = 1290。导出 1290 token 283.9 MiB（2.49 s）。
+
+- A = base + `"答：12345678"`（1290），尾批 m=4 → `valid planes 3/8`，
+  别名 `1287..1289`。导出 1290 token 283.9 MiB。
+- C = base + `"答：12345679"`（1290，LCP=1289，delta 1）：
+  `history-plane alias hit at 1289/1290 (parent 1290, rollback 1, in-process n_past = 0)`，
+  `prompt_n = 1`；与同形 split 参考 `dlogp_max = 0.084`（tolerance 1.0）。
+- B = base + `"问：87654321"`（1290，LCP=1280，delta 10）：
+  无别名、无 rollback refused，`tiered hit window=1280 attn=1280 -> restore 1280`，
+  `prompt_n = 10`；与同形 split 参考 `dlogp_max = 0.566`（verdict `diverge`，形状噪声，
+  同 top1 17044；参考本身就是 split prefill，避免单发全量 prefill 的形状假阳性）。
+
+### 5.3 单测（`tests/llama-context/cases-rs.cpp`）
+
+- 新增 `rollback-depth`（13 模型组）：
+  - 单个 K-token ubatch 后用 1-token ubatch 推进到 `pos_max = K`，回滚超过
+    `valid_after(1)` 被拒且 `pos_max` 不变；
+  - 再解 3-token ubatch，超过 `valid_after(3)` 的回滚被拒；`get_seq_state`/
+    `set_seq_state` 到新 ctx 后越界回滚同样被拒；
+  - 随后回滚 2 个 token 成功，两 ctx 逐 token 重放比较 nmse ≤ 0；
+  - 另设专项断言：recurrent 在单个 `m = K+1 > K` 的 ubatch 后任何部分回滚都被拒
+    （MMA/chunked 快照契约）；dsv4 在 3-token ubatch 后 `min(N, 3) = 3` 深度可回滚
+    （与 recurrent 的 m-1 契约区分）。
+  - 有效深度按 arch 区分：`deepseek4`/`deepseek41`（dsv4）为 `min(N, m)`；
+    其余（hybrid recurrent）为 `m-1`（m ≤ K 时）。
+- 1.25 全量：`test-llama-context --models build-cuda/tests/test-models -j 4`
+  → **137 passed, 0 failed**（含 `rollback-depth 13`、`rollback-after-restore 13`、
+  `rollback 13`、`replay 13`、`shared 20`）。
+- 本地 CPU：135 passed, 2 skipped, 0 failed。
+- 1.25 GPU 单模型（`-ngl 999 qwen4exp-moe.gguf`）：`rollback-depth`、
+  `rollback-after-restore` PASS。
 
 ---
 
-## 6. 边界：做不到的部分
+## 6. 边界
 
 ### 6.1 零重放不可能
 
 状态是"某个确定长度的快照"。恢复只能落在导出时的长度 L（整段）或 L+d 的平面 d 上，
-目标长度 n > L 时尾部 n−L 必须重放，下界就是 n−L。要 0 重放，唯一可能是 n == L，
-而这恰好触发 §6.2。
+目标长度 n > L 时尾部 n−L 必须重放。`n == L` 时 server 的 `pos_min_thold` 门控会
+`do_reset` 触发全量重算（纯策略门控，未改动）。
 
-### 6.2 精确同长命中被 server 门控打成全量重算
+### 6.2 回退深度受 `--rs-snapshots N` 与尾批大小双重限制
 
-`tools/server/server-context.cpp:5128` 计算 `pos_min_thold`，`:5187` 判断
-`pos_min >= pos_min_thold → do_reset`。实测 A 对 A（1018/1018，日志已打 `opaque hit`）
-仍然 `prompt_n = 1018` 全量 prefill：`has_new_tokens == false` 时
-`pos_eval = pos_next - 1`，`pos_min == pos_min_thold`，于是 `do_reset`。
+最大名义深度 N 在上下文创建时固定；实际有效深度是导出批的 `min(N, m-1)`（recurrent）
+或 `min(N, m)`（dsv4）。`--rs-snapshots` 越大，blob 内平面越多（放大 ≈ 1 + N × 平面占比）。
+上下文会把 `n_batch`/`n_ubatch` 抬到至少 `N+2`（`split_equal` 要求
+`n_ubatch > n_keep_tail = N+1`），显式过小的 `-ub` 不会把它压回去；若 `n_ctx` 本身不足以
+容纳该裕量，上下文创建时会把 `n_rs_seq` 钳到 `n_ubatch-2` 并打警告，而不是在首个 batch
+断言崩溃。N 没有上限校验，额外内存约为 `N` 份平面状态。
+深度不够的请求不会出错：别名缺省，退化到 tiered window / 全量重算。
 
-这是纯策略门控，不是能力缺失：加一个"本 slot 刚通过 KVOF 恢复、位置正好对齐"的
-短路标记（`kvo_exact_hit`）即可。本次没有改门控语义。
+### 6.3 CUDA MMA 路径的快照契约
 
-### 6.3 回退深度受 `--rs-snapshots N` 限制
+`ggml_gated_delta_net` 在 `m > K` 时只保证 slot 0 有效；旧实现把 `gdn_out` 的
+`min(m, K)` 行 scatter 进 cache，MMA 后端下会把未写的 slot 搬进 cache（garbage）。
+现已在 graph builder（`src/models/delta-net-base.cpp`）与五个融合后端
+（CUDA / Metal / SYCL / WebGPU / Hexagon，均在 `m > K` 时收成只写 1 行）统一为保守
+`n_written`，并有 `rollback-depth` 单测兜底。CPU/Vulkan/OpenCL/ARM 等非融合路径本身写满
+`min(m, K)` 行，语义不受影响。
 
-平面数量在上下文创建时固定（`llama_n_rs_seq`），最大可回退 N 个 token。
-N 越大，blob 里的平面越多（放大 ≈ 1 + N × 平面占比），且 `split_equal(n_ubatch, ..., N+1)`
-要求末尾 N+1 个 token 落在同一个 ubatch 里，N 过大影响调度灵活性。
+### 6.4 native DSV4 / DSA 架构不写别名
 
-### 6.4 dsv4 压缩 KV 的块量化
+`llama_memory_has_recurrent()` 只对 `hybrid` / `hybrid_iswa` 为真；native
+`llama_kv_cache_dsv4`（deepseek4 / deepseek41）为假，因此：
+- `history_planes_active()` 为假 → 不走 `kvo_export_history_tiered`；
+- `valid_d = 0` → `kvo_store_whole_and_aliases` 只写整段 blob（含 `DSPL` trailer），不写别名；
+- 恢复只能整段命中。
+`llama_kv_cache_dsv4` 内的 `rs_valid`/平面/`seq_rm` 守卫仍保留，`llama_memory_seq_rs_planes`
+也返回 dsv4 的有效平面深度（供 spec 回滚守卫使用），并为将来开放 dsv4 别名提供安全前置
+（压缩 KV 行按 ratio 分块的过期块限制仍存在）。
+同样，legacy whole-prefix opaque 路径（`kvo_export_opaque`，非 direct）不写别名；
+别名的写端只在 tiered hybrid 与 opaque_direct 的 `kvo_store_whole_and_aliases`。
+`--rs-snapshots` 没有上限校验：每个 seq 额外占用 `N` 份平面内存（recurrent/dsv4 状态），
+且 `large N` 会按 `(1+N)` 放大 blob；超出可用内存会在上下文创建/分配时失败。
+ctx 同时负责把 `n_batch/n_ubatch` 抬到 `N+2`（上限为 `n_ctx`）；两者装不下时自动把
+`n_rs_seq` 钳到 `n_ubatch-2` 并告警。
 
-DSV4 的 CSA/HCA/LID 行按 ratio 分块（4 / 128 / ...），一个块只有在整块 token 都
-处理过之后才稳定。尾部回滚若停在块中间，块里会留下"未来 token"的贡献。因此别名
-只在 `has_recurrent`（hybrid）上启用；纯 dsv4 仍用整段 + 平面 trailer。
-这条是引擎的已知限制，不是本层的实现选择问题。
+### 6.5 hybrid + unified 的 scratch 序列
 
-### 6.5 真实 hybrid 模型上的 scratch seq 崩溃（未解决）
+v3.1.5 的 `failed to remove sequence 4` 根因（unified 下 scratch seq 越界）已在
+`server-context.cpp` 修复：`kvo_scratch_is_slot = llama_memory_has_recurrent(ctx_tgt)` 为真且
+`kv_unified && n_parallel >= 2` 时把**最后一个 slot 序列**留作 scratch
+（`reserved_seq = n_parallel - 1`），不增加 `n_seq_max`/`size_swa`。1.25 上 `--kv-unified -np 2` 的 Qwen4 实测正常。
 
-`Qwen3.5-9B-Q4_K_S`（hybrid，tiered 模式，`--kv-unified` 默认开启）在导出第一个
-attention chunk 后 ABORT：
+### 6.6 测试覆盖
 
-```
-E:/WorkBuddy-work/wt-dsv4/common/common.cpp:1648: failed to remove sequence 4 with p0=0, p1=-1
-```
-
-根因：unified 模式下 `tools/server/server.cpp:158-161` 不为 scratch seq bump
-`n_parallel`（scratch = 4，`n_seq_max = 4`），而 recurrent 子缓存的
-`seq_rm` 在 `seq_id >= size` 时直接返回 false（`src/llama-memory-recurrent.cpp:188`），
-`common_context_seq_rm` 把它升级成 `GGML_ABORT`（`common/common.cpp:1645-1649`）。
-这是 v3.1.5 tiered 路径的既有限制，只在"hybrid + unified + tiered"组合上出现；
-micro-qwen4exp 走 direct opaque，不碰 scratch seq，所以没有触发。
-本次未修改该路径（会改变 SWA 几何，见 `server.cpp:149-157` 的注释）。
-
-### 6.6 单测覆盖
-
-`tests/llama-context/cases-rs.cpp` 新增 `rollback-after-restore`：n_rs_seq = 8，
-decode 9 个 token → 保存 → 恢复到新 ctx → `seq_rm(rollback_pos, -1)` → 重放 3 个 token，
-要求与"只 decode 前缀"的参考 ctx 的 nmse ≤ 0。修复前在 qwen4exp-moe 上 FAIL
-（`max diff 0.005717, nmse 0.003370`），修复后 PASS。
-`rollback|replay|shared` 在 deepseek4-moe / deepseek41-moe / qwen4exp-moe / qwen35-dense /
-qwen35moe-moe / kimi-k3-moe 上全过（13 passed / 124 skipped / 0 failed）。
+- `tests/llama-context/cases-rs.cpp`：`rollback-depth`、`rollback-after-restore`、
+  `rollback`、`replay`、`shared`。
+- `tests/kvof/dsv4-history-planes.py`：整块命中 / 有效深度别名命中（C） / 过深回退（B）/
+  损坏 blob / `--rs-snapshots 0` 对照。
+- `tests/kvof/qwen4-rs-snapshots.py`：真实 Qwen4-35B-A3B，CUDA MMA，tiered hybrid。
 
 ---
 
 ## 7. 复现
 
 ```bash
-# 三场景（场景 1 别名 / 场景 2 整块 / 场景 3 损坏 blob / 对照组）
-python tests/kvof/dsv4-history-planes.py --chunk 128 --repeats 3 \
-    --out tests/kvof/dsv4-history-planes.json
+# micro 夹具（4 场景）
+python tests/kvof/dsv4-history-planes.py \
+    --server build-cuda/bin/llama-server \
+    --model /mnt/datavol/kvoff/merged-2026-12-16/models/micro-qwen4exp-bpe.gguf \
+    --store-script ../suite/store/kvoffload/server.py \
+    --out /tmp/dsv4.json
 
-# 无平面基线（放大倍数分母）
-python tests/kvof/dsv4-history-planes.py --chunk 128 --repeats 1 --rs-snapshots 0 \
-    --out tests/kvof/dsv4-history-planes-n0.json
+# 真实 Qwen4-35B-A3B（CUDA MMA, tiered hybrid）
+python tests/kvof/qwen4-rs-snapshots.py \
+    --server build-cuda/bin/llama-server \
+    --model /mnt/datavol/.lmstudio/models/lmstudio-community/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf \
+    --store-script ../suite/store/kvoffload/server.py \
+    --chunk 256 --rs-snapshots 8 --ngl 999 --threads 12 \
+    --log-dir /tmp/qwen4-rs-snapshots --out /tmp/qwen4-rs.json
 ```
 
-脚本自起存储节点（`tests/kvof/kvoffload/server.py`），每个 phase 起一个冷 server，
-按 phase 截取日志片段（避免读到上一 phase 的行）。
-
-关键日志（本次实跑原文）：
+关键日志（1.25 实跑原文）：
 
 ```
-kv offload: history planes enabled, 8 rollback snapshots per seq
-kv offload: exported 1 opaque object (1018 tokens, 30.6 MiB) in 416.7 ms (sync, ok)
-kv offload: exported 8 history-plane aliases for prefixes 1010..1017
-kv offload: opaque hit at 1018/1020 tokens (in-process n_past = 0)
-kv offload: history-plane alias hit at 1013/1027 tokens (parent 1018, rollback 5, in-process n_past = 0)
-kv offload: opaque direct state write failed, recomputing        # --rs-snapshots 0 对照
+kv offload: exported 3 history-plane aliases for prefixes 1283..1285 (valid planes 3/8)
+kv offload: history-plane alias hit at 1283/1286 tokens (parent 1286, rollback 3, in-process n_past = 0)
+kv offload: restored 1283 tokens from one whole-prefix state (19.7 MiB), memory seq_pos_max = 1282
 ```
-
----
-
-## 8. 给白皮书的"可实现上界"建议
-
-可以写成"可实现"的：
-
-- blob 携带全部 (1+N) 平面，跨进程、跨 restart 可用，默认配置字节兼容。
-- 短前缀复用：命中平面后只重放 `n−L` 个尾部 token，实测 2 / 14 token；
-  放大 ≈ 1 + N × 平面占比，别名本身可忽略。
-- 失败路径干净：blob 损坏 / 平面数不符 / 回滚被拒，都退回全量重算，输出与基线一致。
-
-不能写成"可实现"的：
-
-- 零重放（0 token）。下界是 `n−L`，且 `n == L` 会被 server 门控全量重算。
-- 任意深度回退。d 受 `--rs-snapshots N` 限制，N 在上下文创建时固定。
-- 在纯 DSV4（压缩 KV）上用别名。块量化让尾部回滚不精确，当前只做整段 + 平面。
-- 在 hybrid + unified + tiered 上跑通真实模型。scratch seq 越界会 ABORT（§6.5），
-  需要单独修 `n_seq_max` 或绕开 scratch seq，属于下一层的工作。

@@ -3286,7 +3286,7 @@ static bool ggml_webgpu_can_fuse_gdn_cache(const struct ggml_cgraph * cgraph, in
     const int64_t       n_seqs    = src_v->ne[3];
     const int64_t       D         = S_v * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0);  // snapshot slot count
-    const int64_t       n_written = std::min<int64_t>(n_tokens, K);  // newest n_written slots are written
+    const int64_t       n_written = (n_tokens > K ? 1 : std::min<int64_t>(n_tokens, K));  // same contract as graph builder: m > K only guarantees slot 0
 
     // snapshot tail starts right after the attention scores
     const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);

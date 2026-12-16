@@ -339,7 +339,7 @@ static bool fuse_gdn_cpy(const ggml_hexagon_session * sess, htp_opnode & prev, c
     const int64_t K         = ggml_get_op_params_i32(prev.node, 0);
     const size_t  tail_off  = (size_t) S_v * H * n_tokens * n_seqs * sizeof(float);
     const int64_t D         = S_v * S_v * H;
-    const int64_t n_written = std::min<int64_t>(n_tokens, K);
+    const int64_t n_written = (n_tokens > K ? 1 : std::min<int64_t>(n_tokens, K)); // same contract as graph builder: m > K only guarantees slot 0
 
     if (cpy_src->op != GGML_OP_VIEW || !htp_same_tensor_data(cpy_src->view_src, gdn_out) ||
         cpy_src->view_offs != tail_off || !ggml_is_contiguous(cpy_src)) {

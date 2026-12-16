@@ -25,7 +25,10 @@ static constexpr uint32_t DSV4_STATE_MODE_PARTIAL  = 1;
 static constexpr uint32_t DSV4_K_CACHE_STATE_VER   = 2;
 static constexpr uint32_t DSV4_COMP_STATE_VER      = 1;
 static constexpr uint32_t DSV4_COMP_PLANE_MAGIC    = 0x4C505344; // 'DSPL'
-static constexpr uint32_t DSV4_COMP_PLANE_VER      = 1;
+// v2: the trailer carries only the planes the exporting ubatch actually computed
+// (n_planes <= n_rs_seq). v1 pre-dates valid-depth tracking, so its slots could
+// hold duplicates/stale rows; rejecting v1 blobs avoids rolling back into them.
+static constexpr uint32_t DSV4_COMP_PLANE_VER      = 2;
 
 static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);
@@ -1121,7 +1124,8 @@ void llama_dsv4_comp_state::state_write(
         llama_io_write_i & io,
         llama_seq_id seq_id,
         llama_state_seq_flags flags,
-        const std::vector<uint32_t> & rs_idx) const {
+        const std::vector<uint32_t> & rs_idx,
+        uint32_t n_planes) const {
     GGML_UNUSED(flags);
 
     uint32_t s0;
@@ -1160,21 +1164,28 @@ void llama_dsv4_comp_state::state_write(
     // ubatch. The section above serializes exactly one of them - the one rs_idx
     // selects - so a restore leaves the spare planes at whatever the destination
     // buffer contained, and the first rollback after a restore reads garbage.
-    // Carry them in a self-describing trailer. Layout is unchanged when the caller
-    // never asked for snapshots (n_rs_seq == 0), so old blobs keep restoring.
+    // Carry only the planes the last ubatch actually computed (rs_valid), relative
+    // to the exported boundary, in a self-describing trailer. Layout is unchanged
+    // when the caller never asked for snapshots (n_rs_seq == 0), so old blobs keep
+    // restoring; a blob may carry fewer planes than n_rs_seq (see n_planes).
     if (n_rs_seq > 0) {
         const uint32_t trailer_magic = DSV4_COMP_PLANE_MAGIC;
         const uint32_t trailer_ver   = DSV4_COMP_PLANE_VER;
 
         io.write(&trailer_magic, sizeof(trailer_magic));
         io.write(&trailer_ver,   sizeof(trailer_ver));
-        io.write(&n_rs_seq,      sizeof(n_rs_seq));
+        io.write(&n_planes,      sizeof(n_planes));
         io.write(&ns,            sizeof(ns));
 
-        for (uint32_t p = 1; p <= n_rs_seq; ++p) {
+        for (uint32_t p = 1; p <= n_planes; ++p) {
             std::vector<uint32_t> plane_ids(ns);
             for (uint32_t s = 0; s < ns; ++s) {
-                plane_ids[s] = p*n_stream + s0 + s;
+                // the exported main state is plane rs_idx[seq] of that stream, so the
+                // p-th spare plane is memory plane rs_idx[seq] + p (relative to the
+                // exported boundary, never an absolute plane of an older boundary)
+                const uint32_t seq   = seq_id >= 0 ? (uint32_t) seq_id : s0 + s;
+                const uint32_t base  = seq < rs_idx.size() ? rs_idx[seq] : 0;
+                plane_ids[s] = (base + p)*n_stream + s0 + s;
             }
 
             for (const auto & layer : layers) {
@@ -1187,7 +1198,7 @@ void llama_dsv4_comp_state::state_write(
     }
 }
 
-void llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+uint32_t llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
 
     uint32_t version;
@@ -1229,42 +1240,48 @@ void llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id
     }
 
     // [TAG_DSV4_STATE_PLANES] spare rollback planes, see state_write
-    if (n_rs_seq > 0) {
-        uint32_t trailer_magic;
-        uint32_t trailer_ver;
-        uint32_t n_planes;
-        uint32_t ns_ref;
+    if (n_rs_seq == 0) {
+        return 0;
+    }
 
-        io.read(&trailer_magic, sizeof(trailer_magic));
-        io.read(&trailer_ver,   sizeof(trailer_ver));
-        io.read(&n_planes,      sizeof(n_planes));
-        io.read(&ns_ref,        sizeof(ns_ref));
+    uint32_t trailer_magic;
+    uint32_t trailer_ver;
+    uint32_t n_planes;
+    uint32_t ns_ref;
 
-        if (trailer_magic != DSV4_COMP_PLANE_MAGIC || trailer_ver != DSV4_COMP_PLANE_VER) {
-            throw std::runtime_error("DSV4 compressor plane trailer mismatch");
+    io.read(&trailer_magic, sizeof(trailer_magic));
+    io.read(&trailer_ver,   sizeof(trailer_ver));
+    io.read(&n_planes,      sizeof(n_planes));
+    io.read(&ns_ref,        sizeof(ns_ref));
+
+    if (trailer_magic != DSV4_COMP_PLANE_MAGIC || trailer_ver != DSV4_COMP_PLANE_VER) {
+        throw std::runtime_error("DSV4 compressor plane trailer mismatch");
+    }
+    // the writer only packs the planes its last ubatch actually computed; a blob may
+    // carry fewer planes than this context keeps, never more than it can hold
+    if (n_planes > n_rs_seq || ns_ref != ns) {
+        throw std::runtime_error("DSV4 compressor plane count mismatch");
+    }
+
+    for (uint32_t p = 1; p <= n_planes; ++p) {
+        std::vector<uint32_t> plane_ids(ns);
+        for (uint32_t s = 0; s < ns; ++s) {
+            plane_ids[s] = p*n_stream + s0 + s;
         }
-        if (n_planes != n_rs_seq || ns_ref != ns) {
-            throw std::runtime_error("DSV4 compressor plane count mismatch");
-        }
 
-        for (uint32_t p = 1; p <= n_planes; ++p) {
-            std::vector<uint32_t> plane_ids(ns);
-            for (uint32_t s = 0; s < ns; ++s) {
-                plane_ids[s] = p*n_stream + s0 + s;
+        for (const auto & layer : layers) {
+            uint32_t il_ref;
+            io.read(&il_ref, sizeof(il_ref));
+            if (il_ref != layer.il) {
+                throw std::runtime_error("DSV4 compressor plane layer id mismatch");
             }
 
-            for (const auto & layer : layers) {
-                uint32_t il_ref;
-                io.read(&il_ref, sizeof(il_ref));
-                if (il_ref != layer.il) {
-                    throw std::runtime_error("DSV4 compressor plane layer id mismatch");
-                }
-
-                dsv4_state_read_tensor_streams(io, layer.kv,    state_size, state_size, s0, ns, &plane_ids);
-                dsv4_state_read_tensor_streams(io, layer.score, state_size, state_size, s0, ns, &plane_ids);
-            }
+            dsv4_state_read_tensor_streams(io, layer.kv,    state_size, state_size, s0, ns, &plane_ids);
+            dsv4_state_read_tensor_streams(io, layer.score, state_size, state_size, s0, ns, &plane_ids);
         }
     }
+
+    return n_planes;
 }
 
 ggml_tensor * llama_dsv4_comp_state::get_kv_all(ggml_context * ctx, int32_t il) const {
@@ -1338,7 +1355,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     hparams_lid(model.hparams),
     n_seq_max(n_seq_max),
     n_rs_seq(n_rs_seq),
-    rs_idx(n_seq_max, 0) {
+    rs_idx(n_seq_max, 0),
+    rs_valid(n_seq_max, 0) {
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1700,7 +1718,7 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
         }
 
         const llama_pos rollback = pos_max - (p0 - 1);
-        if (rollback < 1 || rollback > (llama_pos) n_rs_seq) {
+        if (rollback < 1 || rollback > (llama_pos) seq_rs_planes(seq_id)) {
             return false;
         }
 
@@ -1739,7 +1757,8 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     lid_state->seq_cp(seq_id_src, seq_id_dst);
 
     if (seq_id_src != seq_id_dst) {
-        rs_idx[seq_id_dst] = 0;
+        rs_idx[seq_id_dst]   = 0;
+        rs_valid[seq_id_dst] = 0;
     }
 }
 
@@ -1837,9 +1856,41 @@ void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id
         dsv4_state_write_k_cache(io, kv_lid.get(), seq_id, flags, n_rows_lid, comp_il_src);
     }
 
-    csa_state->state_write(io, seq_id, flags, rs_idx);
-    hca_state->state_write(io, seq_id, flags, rs_idx);
-    lid_state->state_write(io, seq_id, flags, rs_idx);
+    // Only the planes the last applied ubatch actually computed are valid rollback
+    // targets; the deeper planes hold duplicate/stale rows. Export the planes relative
+    // to the boundary (rs_idx main plane), as many as every exported stream has.
+    // Whole-cache writes (seq_id < 0) take the minimum over sequences that actually
+    // hold cells: idle sequences keep rs_valid == 0 from construction and must not
+    // pin a non-empty cache export down to zero planes.
+    uint32_t n_planes = n_rs_seq;
+    if (seq_id >= 0) {
+        n_planes = seq_rs_planes(seq_id);
+    } else {
+        bool any = false;
+        bool mixed = false;
+        const uint32_t base = !rs_idx.empty() ? rs_idx[0] : 0;
+        for (uint32_t s = 0; s < n_seq_max; ++s) {
+            if (kv_raw->seq_pos_max((llama_seq_id) s) < 0) {
+                continue;
+            }
+            any = true;
+            // unified (n_stream == 1) serializes every stream's main plane from
+            // rs_idx[0]; if another active sequence has a different pending base
+            // the per-stream plane offsets are not comparable, so ship no planes
+            // rather than planes aligned to the wrong boundary.
+            if (csa_state->get_n_stream() == 1 && s < rs_idx.size() && rs_idx[s] != base) {
+                mixed = true;
+            }
+            n_planes = std::min(n_planes, seq_rs_planes((llama_seq_id) s));
+        }
+        if (!any || mixed) {
+            n_planes = 0;
+        }
+    }
+
+    csa_state->state_write(io, seq_id, flags, rs_idx, n_planes);
+    hca_state->state_write(io, seq_id, flags, rs_idx, n_planes);
+    lid_state->state_write(io, seq_id, flags, rs_idx, n_planes);
 }
 
 void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1867,25 +1918,52 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         throw std::runtime_error("DSV4 state flags mismatch");
     }
 
-    kv_raw->state_read(io, seq_id, flags);
+    try {
+        kv_raw->state_read(io, seq_id, flags);
 
-    if (!partial_only) {
+        if (!partial_only) {
+            clear_compressed(seq_id, true);
+
+            dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
+            dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
+            dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
+        }
+
+        const uint32_t n_planes_csa = csa_state->state_read(io, seq_id, flags);
+        const uint32_t n_planes_hca = hca_state->state_read(io, seq_id, flags);
+        const uint32_t n_planes_lid = lid_state->state_read(io, seq_id, flags);
+        if (n_planes_csa != n_planes_hca || n_planes_csa != n_planes_lid) {
+            throw std::runtime_error("DSV4 compressor plane counts disagree");
+        }
+
+        if (seq_id >= 0) {
+            GGML_ASSERT((uint32_t) seq_id < n_seq_max);
+            rs_idx[seq_id] = 0;
+            // only the planes the blob actually carried are rollback targets
+            rs_valid[seq_id] = n_planes_csa;
+        } else {
+            std::fill(rs_idx.begin(),   rs_idx.end(),   0);
+            std::fill(rs_valid.begin(), rs_valid.end(), n_planes_csa);
+        }
+    } catch (...) {
+        // A rejected/truncated blob must not leave a half-restored sequence behind:
+        // raw cells may already have been replaced and compressed rows/planes may be
+        // partially overwritten. Drop everything this call could have touched so the
+        // caller falls back to a full recompute from a clean state.
         clear_compressed(seq_id, true);
-
-        dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
-        dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
-        dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
-    }
-
-    csa_state->state_read(io, seq_id, flags);
-    hca_state->state_read(io, seq_id, flags);
-    lid_state->state_read(io, seq_id, flags);
-
-    if (seq_id >= 0) {
-        GGML_ASSERT((uint32_t) seq_id < n_seq_max);
-        rs_idx[seq_id] = 0;
-    } else {
-        std::fill(rs_idx.begin(), rs_idx.end(), 0);
+        if (seq_id >= 0) {
+            if ((uint32_t) seq_id < n_seq_max) {
+                const bool rm_ok = kv_raw->seq_rm(seq_id, 0, -1);
+                GGML_UNUSED(rm_ok);
+                rs_idx[seq_id]   = 0;
+                rs_valid[seq_id] = 0;
+            }
+        } else {
+            kv_raw->clear(true);
+            std::fill(rs_idx.begin(),   rs_idx.end(),   0);
+            std::fill(rs_valid.begin(), rs_valid.end(), 0);
+        }
+        throw;
     }
 }
 
@@ -1946,6 +2024,46 @@ void llama_kv_cache_dsv4::reset_rs_idx_for_ubatches(const std::vector<llama_ubat
     }
 }
 
+uint32_t llama_kv_cache_dsv4::get_rs_valid(llama_seq_id seq_id) const {
+    if (n_rs_seq == 0 || seq_id < 0 || (size_t) seq_id >= rs_valid.size()) {
+        return 0;
+    }
+    return rs_valid[seq_id];
+}
+
+uint32_t llama_kv_cache_dsv4::seq_rs_planes(llama_seq_id seq_id) const {
+    if (n_rs_seq == 0 || seq_id < 0 || (size_t) seq_id >= rs_valid.size()) {
+        return 0;
+    }
+    const uint32_t base = (size_t) seq_id < rs_idx.size() ? rs_idx[seq_id] : 0;
+    const uint32_t have = rs_valid[seq_id];
+    return have > base ? std::min<uint32_t>(n_rs_seq, have - base) : 0;
+}
+
+// Valid rollback depth of the last applied ubatch. The DSV4 compressor keeps the
+// pre-ubatch ring state until persistence (which runs after the snapshot copies),
+// so plane m (m = tokens of this seq in the ubatch) is the boundary state itself
+// and remains valid; deeper planes are duplicates of plane m.
+void llama_kv_cache_dsv4::note_ubatch(const llama_ubatch & ubatch) const {
+    if (n_rs_seq == 0) {
+        return;
+    }
+    std::vector<uint32_t> n_tok(rs_valid.size(), 0);
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][s];
+            if (seq_id >= 0 && (size_t) seq_id < n_tok.size()) {
+                n_tok[seq_id]++;
+            }
+        }
+    }
+    for (size_t s = 0; s < n_tok.size(); ++s) {
+        if (n_tok[s] > 0) {
+            rs_valid[s] = std::min<uint32_t>(n_rs_seq, n_tok[s]);
+        }
+    }
+}
+
 void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
     if (seq_id < 0) {
         kv_csa->clear(data);
@@ -1975,9 +2093,11 @@ void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
     lid_state->clear(seq_id, data);
 
     if (seq_id >= 0) {
-        rs_idx[seq_id] = 0;
+        rs_idx[seq_id]   = 0;
+        rs_valid[seq_id] = 0;
     } else {
-        std::fill(rs_idx.begin(), rs_idx.end(), 0);
+        std::fill(rs_idx.begin(),   rs_idx.end(),   0);
+        std::fill(rs_valid.begin(), rs_valid.end(), 0);
     }
 }
 
@@ -2349,6 +2469,9 @@ bool llama_kv_cache_dsv4_context::apply() {
         csa_state->apply_copies(sc_info_csa);
         hca_state->apply_copies(sc_info_hca);
         lid_state->apply_copies(sc_info_lid);
+    } else {
+        // snapshot planes of a ubatch are only consumed after this ubatch ran
+        kv->note_ubatch(ubatches[i_next]);
     }
 
     return res;

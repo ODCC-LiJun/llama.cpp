@@ -259,7 +259,7 @@ static bool ggml_metal_fusion_check_gdn_cache(
     const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
 
     const int64_t D         = S_v * S_v * H;
-    const int64_t n_written = std::min<int64_t>(n_tokens, K);
+    const int64_t n_written = (n_tokens > K ? 1 : std::min<int64_t>(n_tokens, K)); // same contract as graph builder: m > K only guarantees slot 0
 
     const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
     const ggml_tensor * dst = cpy->src[1]; // cache view

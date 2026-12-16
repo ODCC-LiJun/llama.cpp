@@ -581,8 +581,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
 
-    // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
-    const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
+    // Snapshot contract (see ggml_gated_delta_net): m <= K writes slots 0..m-1,
+    // while m > K only guarantees slot 0 - the chunked MMA backend leaves slots
+    // 1..K-1 untouched. Never copy more than that: the untouched slots of gdn_out
+    // are uninitialized and would be scattered into the recurrent cache.
+    const int64_t n_written = n_seq_tokens > K ? 1 : std::min<int64_t>(n_seq_tokens, K);
 
     // write the produced snapshots into the recurrent cache (snapshot slot i -> rollback group i)
     ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,

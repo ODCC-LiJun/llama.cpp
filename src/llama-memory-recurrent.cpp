@@ -35,6 +35,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(n_seq_max, 0);
+    rs_valid.assign(n_seq_max, 0);
 
     cells.clear();
     cells.resize(mem_size);
@@ -160,6 +161,7 @@ void llama_memory_recurrent::clear(bool data) {
     }
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
+    std::fill(rs_valid.begin(), rs_valid.end(), 0);
 }
 
 bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -181,6 +183,11 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     const bool rm_all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
     if (rm_all) {
         set_rs_idx(seq_id, 0);
+        if (seq_id < 0) {
+            std::fill(rs_valid.begin(), rs_valid.end(), 0);
+        } else if ((size_t) seq_id < rs_valid.size()) {
+            rs_valid[seq_id] = 0;
+        }
     }
 
     // models like Mamba or RWKV can't have a state partially erased at the end
@@ -203,12 +210,15 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 // the filter kept no layer (e.g. an MTP draft context), so only the position moves back
                 if (is_empty()) {
                     cell.pos = p0 - 1;
+                    rs_valid[seq_id] = 0;
+                    rs_idx[seq_id]   = 0;
                     return true;
                 }
                 const llama_pos rollback = cell.pos - (p0 - 1);
-                // pending rollback is single-use
+                // pending rollback is single-use; the target plane must also be one the
+                // last ubatch actually computed (deeper planes are stale)
                 const bool pending = rs_idx[seq_id] != 0;
-                if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
+                if (!pending && rollback >= 1 && rollback <= (llama_pos) rs_valid[seq_id]) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     cell.pos = p0 - 1;
                     return true;
@@ -218,6 +228,8 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
                 tail_id = -1;
+                rs_valid[seq_id] = 0;
+                rs_idx[seq_id]   = 0;
             }
         }
     } else {
@@ -286,12 +298,26 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
                 cell_dst.src = -1;
                 used -= 1;
             }
+            if ((size_t) seq_id_dst < rs_valid.size()) {
+                rs_valid[seq_id_dst] = 0;
+            }
+            if ((size_t) seq_id_dst < rs_idx.size()) {
+                rs_idx[seq_id_dst] = 0;
+            }
         }
         if (tail_src.tail >= 0) {
             auto & cell_src = cells[tail_src.tail];
 
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
+            // the destination now owns the source's state, and with it the source's
+            // pending rollback and valid snapshot depth
+            if ((size_t) seq_id_dst < rs_valid.size() && (size_t) seq_id_src < rs_valid.size()) {
+                rs_valid[seq_id_dst] = rs_valid[seq_id_src];
+            }
+            if ((size_t) seq_id_dst < rs_idx.size() && (size_t) seq_id_src < rs_idx.size()) {
+                rs_idx[seq_id_dst] = rs_idx[seq_id_src];
+            }
         }
     }
 }
@@ -325,6 +351,13 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != size && new_head < head) {
         head = new_head;
+    }
+
+    for (size_t s = 0; s < rs_valid.size(); ++s) {
+        if ((llama_seq_id) s != seq_id) {
+            rs_valid[s] = 0;
+            rs_idx[s]   = 0;
+        }
     }
 }
 
@@ -428,6 +461,42 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     GGML_ASSERT(idx <= n_rs_seq);
 
     rs_idx[seq_id] = idx;
+}
+
+uint32_t llama_memory_recurrent::seq_rs_planes(llama_seq_id seq_id) const {
+    if (n_rs_seq == 0 || seq_id < 0 || (size_t) seq_id >= rs_valid.size()) {
+        return 0;
+    }
+
+    const uint32_t base = (size_t) seq_id < rs_idx.size() ? rs_idx[seq_id] : 0;
+    const uint32_t have = rs_valid[seq_id];
+
+    return have > base ? std::min<uint32_t>(n_rs_seq, have - base) : 0;
+}
+
+// The snapshot contract of ggml_gated_delta_net: a ubatch of m tokens writes
+// snapshot slots 0..m-1 when m <= K (= n_rs_seq + 1), but only slot 0 is
+// guaranteed when m > K (chunked / MMA backends skip the deeper slots). Slots
+// deeper than the last ubatch wrote keep whatever an older ubatch left there,
+// which is a state of a different position: not a valid rollback target.
+void llama_memory_recurrent::note_ubatch(const llama_ubatch & ubatch) {
+    if (n_rs_seq == 0) {
+        return;
+    }
+
+    const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
+    const uint32_t K = n_rs_seq + 1;
+    const uint32_t valid = (n_seq_tokens >= 1 && n_seq_tokens <= K) ? n_seq_tokens - 1 : 0;
+
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        const uint32_t i = s * n_seq_tokens;
+        for (uint32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+            const llama_seq_id seq_id = ubatch.seq_id[i][j];
+            if (seq_id >= 0 && (size_t) seq_id < rs_valid.size()) {
+                rs_valid[seq_id] = valid;
+            }
+        }
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
@@ -884,13 +953,23 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 //   - seq_id < 0 (whole-cache state) writes n_planes = 0.
 
 static constexpr uint32_t RS_PLANE_MAGIC   = 0x4C505352; // 'RSPL'
-static constexpr uint32_t RS_PLANE_VERSION = 1;
+// v2: the trailer carries only the planes the exporting ubatch actually computed
+// (n_planes <= n_rs_seq). v1 writers packed every slot, including stale ones, so
+// rejecting v1 blobs is safer than letting a rollback target an uninitialized plane.
+static constexpr uint32_t RS_PLANE_VERSION = 2;
 
 void llama_memory_recurrent::state_write_planes(llama_io_write_i & io, llama_seq_id seq_id) const {
     const uint32_t magic    = RS_PLANE_MAGIC;
     const uint32_t version  = RS_PLANE_VERSION;
-    const uint32_t n_planes = seq_id >= 0 ? n_rs_seq : 0;
     const int32_t  tail     = seq_id >= 0 && (size_t) seq_id < cells.size() ? cells[seq_id].tail : -1;
+
+    // With a pending rollback the main state is plane rs_idx[seq] (the boundary the blob
+    // describes), and the spare planes still in memory are relative to the old end
+    // (boundary + rs_idx). Export the planes relative to the written boundary: plane p of
+    // the blob is memory plane (base + p), and only as many as the last ubatch computed
+    // remain valid (seq_rs_planes() is exactly that count, minus the pending base).
+    const uint32_t base = seq_id >= 0 && (size_t) seq_id < rs_idx.size() ? rs_idx[seq_id] : 0;
+    const uint32_t n_planes = seq_rs_planes(seq_id);
     const uint32_t n_rows   = (n_planes > 0 && tail >= 0) ? 1 : 0;
 
     io.write(&magic,    sizeof(magic));
@@ -906,7 +985,7 @@ void llama_memory_recurrent::state_write_planes(llama_io_write_i & io, llama_seq
     const uint32_t n_layer = hparams.n_layer();
 
     for (uint32_t p = 1; p <= n_planes; ++p) {
-        const uint32_t plane_off = p*size + src_row;
+        const uint32_t plane_off = (base + p)*size + src_row;
 
         for (uint32_t il = 0; il < n_layer; ++il) {
             if (r_l[il] != nullptr) {
@@ -966,15 +1045,27 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     // a blob from a context without snapshots ends before this trailer, which throws
     // here and turns the load into a clean failure (the caller recomputes).
     if (n_rs_seq != 0) {
-        state_read_planes(io, seq_id, cell_count);
-    }
-
-    if (n_rs_seq != 0) {
-        set_rs_idx(seq_id, 0);
+        try {
+            const uint32_t n_valid = state_read_planes(io, seq_id, cell_count);
+            set_rs_idx(seq_id, 0);
+            if (seq_id >= 0) {
+                if ((size_t) seq_id < rs_valid.size()) {
+                    // only the planes the blob actually carried are rollback targets
+                    rs_valid[seq_id] = n_valid;
+                }
+            } else {
+                // whole-cache load (seq_id < 0): the writer packs no planes (n_valid == 0)
+                std::fill(rs_valid.begin(), rs_valid.end(), n_valid);
+            }
+        } catch (...) {
+            // a truncated / mismatched trailer must not leave a half-restored cell
+            state_clear(seq_id, cell_head, cell_count);
+            throw;
+        }
     }
 }
 
-void llama_memory_recurrent::state_read_planes(llama_io_read_i & io, llama_seq_id dest_seq_id, uint32_t cell_count) {
+uint32_t llama_memory_recurrent::state_read_planes(llama_io_read_i & io, llama_seq_id dest_seq_id, uint32_t cell_count) {
     uint32_t magic;
     uint32_t version;
     uint32_t n_planes;
@@ -992,9 +1083,11 @@ void llama_memory_recurrent::state_read_planes(llama_io_read_i & io, llama_seq_i
         throw std::runtime_error("mismatched recurrent plane trailer version");
     }
     if (n_planes == 0 || n_rows == 0) {
-        return;
+        return 0;
     }
-    if (n_planes != n_rs_seq) {
+    // a writer only packs the planes its last ubatch actually computed, so a blob may
+    // carry fewer planes than this context keeps (never more than it can hold)
+    if (n_planes > n_rs_seq) {
         throw std::runtime_error("mismatched recurrent plane count");
     }
 
@@ -1052,6 +1145,8 @@ void llama_memory_recurrent::state_read_planes(llama_io_read_i & io, llama_seq_i
             }
         }
     }
+
+    return n_planes;
 }
 
 void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
@@ -1480,6 +1575,7 @@ bool llama_memory_recurrent_context::apply() {
     }
 
     mem->find_slot(ubatches[i_next]);
+    mem->note_ubatch(ubatches[i_next]);
 
     return true;
 }
@@ -1531,12 +1627,24 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     }
 
     uint32_t idx = 0;
+    bool has_idx = false;
     if (!mem->cells[cell_idx].seq_id.empty()) {
-        const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
-        if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
-            idx = mem->rs_idx[seq];
-            // reset rollback idx
-            mem->rs_idx[seq] = 0;
+        // every sequence sharing a cell consumes the same pending rollback; reset
+        // all of them, otherwise the sequences beyond the first keep a stale
+        // pending index (blocking their later seq_rm and tripping the state_write
+        // equality check)
+        for (const llama_seq_id seq : mem->cells[cell_idx].seq_id) {
+            if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
+                if (!has_idx) {
+                    idx = mem->rs_idx[seq];
+                    has_idx = true;
+                } else {
+                    GGML_ASSERT(idx == mem->rs_idx[seq] &&
+                                "shared recurrent cell has different pending rollback indices");
+                }
+                // reset rollback idx
+                mem->rs_idx[seq] = 0;
+            }
         }
     }
     return (int32_t)(idx * mem->size) + src0;

@@ -40,8 +40,10 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-    void state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const std::vector<uint32_t> & rs_idx) const;
-    void state_read (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
+    // n_planes = spare rollback planes still valid relative to the exported boundary
+    // (0..min(n_rs_seq, rs_valid - rs_idx)); the blob trailer carries exactly those.
+    void state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, const std::vector<uint32_t> & rs_idx, uint32_t n_planes) const;
+    uint32_t state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
     ggml_tensor * get_kv       (ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_score    (ggml_context * ctx, int32_t il) const;
@@ -157,6 +159,17 @@ public:
     const std::vector<uint32_t> & get_rs_idx() const;
     void reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches);
 
+    // Valid rollback depth of the last applied ubatch: plane d holds the state d
+    // tokens before the ubatch end, d <= min(n_rs_seq, m) where m is the number of
+    // tokens this sequence had in that ubatch (d == m is the pre-ubatch ring state,
+    // kept because persistence runs after the snapshot copies). Deeper planes are
+    // duplicates of plane m, not states of an earlier position.
+    // seq_rs_planes = valid spare planes relative to the current boundary
+    // (min(n_rs_seq, max(rs_valid - rs_idx, 0))).
+    uint32_t get_rs_valid(llama_seq_id seq_id) const;
+    uint32_t seq_rs_planes(llama_seq_id seq_id) const;
+    void note_ubatch(const llama_ubatch & ubatch) const;
+
 private:
     llama_hparams hparams_raw;
     llama_hparams hparams_csa;
@@ -167,6 +180,7 @@ private:
     const uint32_t n_rs_seq;
 
     std::vector<uint32_t> rs_idx;
+    mutable std::vector<uint32_t> rs_valid;
 
     // [n_layer] storage layer -> layer whose rows it holds (itself, or the source of a mirror)
     std::vector<int32_t> comp_il_src;

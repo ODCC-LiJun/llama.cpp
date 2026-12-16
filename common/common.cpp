@@ -1747,15 +1747,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_rs_seq          = std::max<uint32_t>(params.n_rs_seq, params.speculative.need_n_rs_seq());
     // the rollback snapshots require the trailing (n_rs_seq + 1) tokens of each
     // sequence to stay inside one ubatch, so the batch sizes must be able to
-    // hold that margin (see llama_batch_allocr::split_equal)
-    if (cparams.n_rs_seq > 0) {
-        cparams.n_batch  = std::max(cparams.n_batch,  cparams.n_rs_seq + 1);
-        cparams.n_ubatch = std::max(cparams.n_ubatch, cparams.n_rs_seq + 1);
-    }
+    // hold that margin (see llama_batch_allocr::split_equal). split_equal asserts
+    // n_ubatch > n_keep_tail (n_keep_tail = n_rs_seq + 1), hence n_rs_seq + 2.
+    // Applied after the explicit assignments below so an explicit small -ub
+    // cannot undercut it.
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
+    if (cparams.n_rs_seq > 0) {
+        cparams.n_batch  = std::max(cparams.n_batch,  cparams.n_rs_seq + 2);
+        cparams.n_ubatch = std::max(cparams.n_ubatch, cparams.n_rs_seq + 2);
+    }
     cparams.n_threads         = params.cpuparams.n_threads;
     cparams.n_threads_batch   = params.cpuparams_batch.n_threads == -1 ?
                                 params.cpuparams.n_threads : params.cpuparams_batch.n_threads;

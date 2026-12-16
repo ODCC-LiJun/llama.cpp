@@ -79,7 +79,7 @@ struct config {
 
     // v3 tiered mode (DeepSeek-V4.1 style state separation)
     int                  window_ttl   = 180;   // seconds; recurrent/SWA window state
-    int                  replay_tokens = 128;  // bounded replay window on window miss
+    int                  replay_tokens = 256;  // bounded replay window on window miss
     // v3.1.4: snapshots at the last K chunk boundaries of a prompt (all RAM-only,
     // short TTL). Every snapshot key covers [0, boundary) only - the prompt tail
     // is never part of the key - so a same-prefix prompt with a different tail
@@ -114,8 +114,9 @@ struct config {
 
     // KVOF v3.2.0 历史平面：上下文用 --rs-snapshots N 建时，recurrent/压缩态里
     // 有 (1+N) 份平面（plane d = 末尾往前 d 个 token 的状态）。N > 0 时导出把
-    // 全部平面写进 blob（见 src/llama-memory-recurrent.cpp [TAG_RS_STATE_PLANES]），
-    // 客户端再为长度 n-d（d = 1..N）的前缀写一个 alias 对象（指向父 blob + 平面号）。恢复端
+    // 最后一个 ubatch 实际写过的有效平面写进 blob trailer
+    // （见 src/llama-memory-recurrent.cpp [TAG_RS_STATE_PLANES] / seq_rs_planes），
+    // 客户端再为长度 n-d（d = 1..valid_d）的前缀写一个 alias 对象（指向父 blob + 平面号）。恢复端
     // 命中最长前缀后可以顺带回滚 d 个 token，把"只能整段命中"放宽到"尾部 d 个
     // token 以内可复用"，有界重放从整段降到 d。
     int                  rs_snapshots = 0;
@@ -183,10 +184,11 @@ std::vector<probe> probe_keys(const std::vector<llama_token> & tokens, int chunk
 // key for exactly tokens[0, tokens.size())
 std::string whole_key(const std::vector<llama_token> & tokens);
 
-// KVOF v3.2.0 历史平面 alias。导出一个长度 n 的 opaque blob 时，客户端另外写
-// n-1 .. n-N 这 N 个"别名对象"，每个对象只存 {父键, 平面号 d, 父长度}，指向
-// 同一个父 blob。别名键由前缀链哈希加域分离标签派生，不会与整段对象键冲突；
-// 值为 {父键, d, 父长度}，恢复时先取父 blob，再回滚 d 个 token。
+// KVOF v3.2.0 历史平面 alias。导出一个长度 n 的 opaque blob 时，客户端另外为
+// n-1 .. n-valid_d 这些前缀写"别名对象"（最多 N 个，对应 blob 里实际携带的
+// 有效平面），每个对象只存 {父键, 平面号 d, 父长度}，指向同一个父 blob。
+// 别名键由前缀链哈希加域分离标签派生，不会与整段对象键冲突；值为
+// {父键, d, 父长度}，恢复时先取父 blob，再回滚 d 个 token。
 struct alias_ref {
     std::string parent_key;
     int         plane  = 0; // d: 回滚 token 数，父状态的位置是 L + d

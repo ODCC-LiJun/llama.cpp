@@ -1540,7 +1540,7 @@ private:
                           params_base.kvo_xdtype,
                           llama_kv_cache_rot_k(ctx_tgt), llama_kv_cache_rot_v(ctx_tgt),
                           llama_memory_has_recurrent(ctx_tgt), params_base.swa_full,
-                          params_base.kv_unified, (int) params_base.n_rs_seq,
+                          params_base.kv_unified, (int) llama_n_rs_seq(ctx_tgt),
                           params_base.kvo_arch_policy, kvo_swa_geom)) {
                 kvo::g_cfg.async_store = params_base.kvo_async_store;
                 kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
@@ -3648,9 +3648,27 @@ private:
     // construction. Restoring a *shorter* prefix than what was exported is not
     // possible -- the recurrent state is a function of the entire history, not of a
     // chunk -- which is exactly why these models cannot use the chunked path.
+    // Whether a partial speculative rollback of `n_rollback` tokens needs the
+    // checkpoint path. Shared by the draft (max rollback = draft.size()) and the
+    // accept site so the two can never disagree: an RS context may lack enough
+    // valid planes (native dsv4 with short ubatch / pending rollback, paged
+    // caches where the API reports 0, or any recurrent context whose plane
+    // contract does not cover a full-draft rejection).
+    bool spec_rollback_needs_ckpt(const server_slot & slot, uint32_t n_rollback) const {
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+            return true;
+        }
+        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_rollback == 0) {
+            return false;
+        }
+        return n_rollback > (uint32_t) llama_n_rs_seq(slot.ctx_tgt) ||
+               n_rollback > llama_memory_seq_rs_planes(slot.ctx_tgt, slot.id) ||
+               llama_memory_has_recurrent(slot.ctx_tgt);
+    }
+
     int kvo_restore_opaque(server_slot & slot, const server_tokens & input_tokens, int n_past_in) {
         const int n_total = (int) input_tokens.size();
-        if (n_total == 0) {
+        if (n_total < 2) {
             return n_past_in;
         }
 
@@ -3659,7 +3677,14 @@ private:
             toks[i] = input_tokens[i];
         }
 
-        const auto probes = kvo::probe_keys(toks, kvo::g_cfg.chunk_size);
+        // Probe prefixes strictly shorter than the prompt: the engine always needs
+        // at least one token to evaluate, so a restore that covers the whole prompt
+        // gets decremented to n_total-1 by the server and would then ask for a
+        // one-token partial rollback on top of the restore (a pending rollback can
+        // not be stacked, and for an alias plane d the state at n_total-1 is not
+        // plane d anyway). A repeated prompt is served by the alias at n_total-1.
+        std::vector<llama_token> probe_toks(toks.begin(), toks.begin() + (n_total - 1));
+        const auto probes = kvo::probe_keys(probe_toks, kvo::g_cfg.chunk_size);
         int L = 0;
         const bool any_hit = kvo::lookup_any(probes, L);
 
@@ -3669,11 +3694,16 @@ private:
         // 两者都命中时取更长的 L（重放更少）。
         int alias_len = 0;
         kvo::alias_ref alias;
-        const bool alias_hit = kvo::g_cfg.rs_snapshots > 0 && kvo::g_cfg.has_recurrent &&
+        // Aliases are only written by the tiered hybrid path and by opaque_direct
+        // exports (kvo_store_whole_and_aliases); the legacy whole-prefix opaque
+        // path (non-direct) never writes them and also has no rollback step, so it
+        // must not consult the alias index at all.
+        const bool alias_hit = kvo::g_cfg.opaque_direct && kvo::g_cfg.rs_snapshots > 0 &&
+            kvo::g_cfg.has_recurrent &&
             kvo::lookup_alias(probes, kvo::g_cfg.rs_snapshots, alias_len, alias);
 
         bool use_alias = false;
-        if (alias_hit && alias_len > n_past_in && alias_len <= n_total && (!any_hit || alias_len > L)) {
+        if (alias_hit && alias_len > n_past_in && alias_len < n_total && (!any_hit || alias_len > L)) {
             use_alias = true;
             L = alias_len;
         }
@@ -3758,6 +3788,121 @@ private:
         slot.prompt.tokens = server_tokens(pre, false);
 
         SLT_INF(slot, "kv offload: restored %d tokens from one opaque object (%.1f MiB), "
+                "memory seq_pos_max = %d\n",
+                L, blob.size() / (1024.0 * 1024.0), pos_max);
+        return L;
+    }
+
+    // KVOF v3.2.0 history planes on the tiered hybrid path (qwen4exp since v3.2.2).
+    //
+    // The opaque_direct branch above serves architectures that reject partial
+    // seq_cp (dsv4 / dsa / hybrid-idx before v3.2.2). Hybrid contexts that run
+    // the tiered path keep the same exportable history-plane contract when
+    // --rs-snapshots N > 0: at the prompt boundary the slot sequence is exactly
+    // [0, n_prompt), so one state_get("whole") carries attention + recurrent +
+    // indexer state and the RSPL trailer with the planes the last ubatch actually
+    // computed (at most N). Store that as one whole-prefix object plus the aliases
+    // for those valid planes, and restore a hit (or an alias, then rewind d tokens
+    // through seq_rm) before the chunked tiered restore gets a chance to run. The
+    // default (rs_snapshots == 0) is untouched.
+    //
+    // SWA hybrids are excluded: v3.1.5 measured that their alive-cell layout is
+    // determined by the exporting prompt, and a whole-state write reproduces the
+    // exporter's layout instead of the fresh baseline's (the parity guard lives in
+    // the tiered restore). History planes only promise the recurrent rollback.
+    bool history_planes_active() const {
+        return kvo::g_cfg.enabled && kvo::g_cfg.rs_snapshots > 0 &&
+               kvo::g_cfg.has_recurrent && kvo::g_cfg.n_swa_model == 0;
+    }
+
+    // returns -1 = no candidate (caller continues with its own path)
+    //          0 = candidate found but restore failed; recompute from scratch
+    //         >0 = restored token count (slot prompt truncated to it)
+    int kvo_restore_history_plane(server_slot & slot, const server_tokens & input_tokens,
+                                  int n_past_in) {
+        const int n_total = (int) input_tokens.size();
+        if (n_total == 0) {
+            return -1;
+        }
+        std::vector<llama_token> toks((size_t) n_total);
+        for (int i = 0; i < n_total; i++) {
+            toks[i] = input_tokens[i];
+        }
+
+        // The engine always needs at least one token to evaluate: when the
+        // restored prefix covers the whole prompt the server decrements n_past
+        // and the hybrid memory gate (seq_pos_min = max(attn_min, recr_min) = L-1)
+        // then throws the restore away and re-prefills the whole prompt. So a
+        // restore target never reaches n_total. A repeated prompt is served by
+        // the alias at n_total - 1 (parent n_total, plane 1, 1-token replay).
+        if (n_total < 2) {
+            return -1;
+        }
+        std::vector<llama_token> probe_toks(toks.begin(), toks.begin() + (n_total - 1));
+        const auto probes = kvo::probe_keys(probe_toks, kvo::g_cfg.chunk_size);
+        int L = 0;
+        const bool any_hit = kvo::lookup_any(probes, L);
+        int alias_len = 0;
+        kvo::alias_ref alias;
+        const bool alias_hit = kvo::lookup_alias(probes, kvo::g_cfg.rs_snapshots, alias_len, alias);
+
+        bool use_alias = false;
+        if (alias_hit && alias_len > n_past_in && alias_len <= n_total &&
+                (!any_hit || alias_len > L)) {
+            use_alias = true;
+            L = alias_len;
+        }
+        if ((!use_alias && !any_hit) || L <= n_past_in || L > n_total) {
+            return -1;
+        }
+
+        const std::string key = kvo::whole_key(llama_tokens(toks.begin(), toks.begin() + L));
+        if (use_alias) {
+            SLT_INF(slot, "kv offload: history-plane alias hit at %d/%d tokens (parent %d, rollback %d, "
+                    "in-process n_past = %d)\n",
+                    L, n_total, alias.n_parent, alias.plane, n_past_in);
+        } else {
+            SLT_INF(slot, "kv offload: opaque hit at %d/%d tokens (in-process n_past = %d)\n",
+                    L, n_total, n_past_in);
+        }
+
+        std::vector<uint8_t> blob;
+        if (!kvo::fetch_chunk(use_alias ? alias.parent_key : key, blob)) {
+            // nothing was written to memory yet: let the caller keep its in-process
+            // prefix and fall through to the chunked tiered restore instead of
+            // clearing the slot over a transient fetch failure
+            SLT_WRN(slot, "%s", "kv offload: history-plane fetch failed, falling back\n");
+            return -1;
+        }
+        if (!kvo::state_set(slot.ctx_tgt, slot.id, "whole", blob)) {
+            SLT_WRN(slot, "%s", "kv offload: opaque direct state write failed, recomputing");
+            slot.mem.seq_rm(slot.id, 0, -1);
+            return 0;
+        }
+        if (use_alias) {
+            // The restored blob carries only the planes its exporter actually computed;
+            // a rollback deeper than that has no valid state behind it.
+            const uint32_t avail = llama_memory_seq_rs_planes(slot.ctx_tgt, slot.id);
+            const bool rolled = alias.plane <= (int) avail &&
+                llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, L, -1);
+            if (!rolled) {
+                SLT_WRN(slot, "kv offload: history-plane rollback to %d refused (%d valid planes in blob), "
+                        "recomputing\n", L, (int) avail);
+                slot.mem.seq_rm(slot.id, 0, -1);
+                return 0;
+            }
+        }
+        const int pos_max = (int) llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id);
+        if (pos_max + 1 != L) {
+            SLT_WRN(slot, "kv offload: history-plane restore incomplete (pos_max = %d, want %d), recomputing\n",
+                    pos_max, L - 1);
+            slot.mem.seq_rm(slot.id, 0, -1);
+            return 0;
+        }
+        llama_tokens pre(toks.begin(), toks.begin() + L);
+        slot.prompt.clear();
+        slot.prompt.tokens = server_tokens(pre, false);
+        SLT_INF(slot, "kv offload: restored %d tokens from one whole-prefix state (%.1f MiB), "
                 "memory seq_pos_max = %d\n",
                 L, blob.size() / (1024.0 * 1024.0), pos_max);
         return L;
@@ -4006,13 +4151,24 @@ private:
         //    recurrent cell cannot continue at all.
         if (kvo::g_cfg.has_recurrent) {
             const int wpos = wprobes[wi].n_tokens;
-            if (restored != wpos || wblob.empty() ||
-                !kvo::state_set(slot.ctx_tgt, slot.id, "recr", wblob)) {
+            // Separate the three causes instead of folding them into one
+            // "position mismatch" line: restored == wpos while state_set fails
+            // means the blob was rejected (e.g. plane trailer counts differ),
+            // which the old message reported as "896 vs 896 mismatch".
+            bool window_ok = false;
+            if (restored != wpos || wblob.empty()) {
+                SLT_WRN(slot, "kv offload: window/attn position mismatch (%d vs %d), recomputing\n",
+                        wpos, restored);
+            } else if (kvo::state_set(slot.ctx_tgt, slot.id, "recr", wblob)) {
+                window_ok = true;
+            } else {
+                SLT_WRN(slot, "kv offload: window state write failed at %d tokens (%zu bytes), "
+                        "recomputing\n", wpos, wblob.size());
+            }
+            if (!window_ok) {
                 // A hybrid slot without a matching recurrent cell cannot continue:
                 // seq_pos_max would collapse and the engine re-prefills anyway, but
                 // with a WRONG state. Drop everything and recompute from zero.
-                SLT_WRN(slot, "kv offload: window/attn position mismatch (%d vs %d), recomputing\n",
-                        wpos, restored);
                 slot.mem.seq_rm(slot.id, 0, -1);
                 // Must return 0, NOT n_past_in: the sequence was just cleared, so
                 // the caller's `n_past > 0 && pos_min == -1` check would GGML_ABORT.
@@ -4082,6 +4238,16 @@ private:
             return kvo_restore_opaque(slot, input_tokens, n_past_in);
         }
         if (kvo::g_cfg.m == kvo::mode::tiered) {
+            // KVOF v3.2.0 (merged): with --rs-snapshots N > 0 on a tiered hybrid
+            // context, a whole-prefix state object or one of its history-plane
+            // aliases restores at an exact token position (tail replay reduced to
+            // d + the new tail) and takes precedence over the chunked restore.
+            if (history_planes_active()) {
+                const int hr = kvo_restore_history_plane(slot, input_tokens, n_past_in);
+                if (hr >= 0) {
+                    return hr;
+                }
+            }
             return kvo_restore_tiered(slot, input_tokens, n_past_in);
         }
 
@@ -4599,6 +4765,61 @@ private:
     // DSA / DSV4 / hybrid-idx 内存上安全的全部原因。
     // 非 direct 的 opaque 导出（kvo_export_opaque）只能在生成结束后进行：
     // 那时 slot 序列已带上生成 token，剥离它们必须经过局部 seq_cp。
+    // Store one whole-prefix state blob and, when --rs-snapshots > 0 on a hybrid
+    // context, the history-plane alias pointers for the valid planes (up to N).
+    //
+    // Ordering: the parent PUT must land before any alias, otherwise a reader can
+    // fetch an alias whose parent is not on the node yet. store_aliases() writes
+    // synchronously, so when aliases are due the parent is written synchronously
+    // too even if async_store is on (the async queue would reorder them).
+    void kvo_store_whole_and_aliases(server_slot & slot, const std::vector<llama_token> & toks,
+                                     const std::string & key, std::vector<uint8_t> && blob,
+                                     const kvo::chunk_meta & meta, bool allow_async) {
+        const int n = (int) toks.size();
+        const size_t nbytes = blob.size();
+        // Only the planes the exporting ubatch actually computed are in the blob's
+        // RSPL trailer. An alias may point at a plane at most as deep as that: deeper
+        // planes are stale and the restore would have to refuse the rollback.
+        const int valid_d = kvo::g_cfg.rs_snapshots > 0 && kvo::g_cfg.has_recurrent
+            ? (int) std::min<uint32_t>((uint32_t) kvo::g_cfg.rs_snapshots,
+                                       llama_memory_seq_rs_planes(slot.ctx_tgt, slot.id))
+            : 0;
+        const bool aliases = valid_d > 0;
+        const int64_t t_start = ggml_time_us();
+
+        if (allow_async && kvo::g_cfg.async_store && !aliases) {
+            kvo::store_chunk_async(key, std::move(blob), meta);
+            SLT_INF(slot, "kv offload: serialized 1 opaque object (%d tokens, %.1f MiB) in %.1f ms, "
+                    "upload queued async\n",
+                    n, nbytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+            return;
+        }
+
+        const bool stored = kvo::store_chunk(key, blob, meta);
+        SLT_INF(slot, "kv offload: exported 1 opaque object (%d tokens, %.1f MiB) in %.1f ms (sync, %s)\n",
+                n, nbytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
+                stored ? "ok" : "failed");
+        if (!stored || !aliases) {
+            return;
+        }
+
+        // KVOF v3.2.0：历史平面别名。blob 里带了 (1+valid_d) 份有效平面，plane d 就是
+        // 位置 n-d 的状态；再为 n-1 .. n-valid_d 这几个前缀写一个"指针对象"，指向父
+        // blob + 平面号。这样跨请求只共享前 n-d 个 token 时（尾部不同）也能命中，
+        // 恢复后回滚 d 个 token，重放量从"整段 prompt"降到"d + 新尾部"。
+        // valid_d 是导出那一批 ubatch 实际算出的平面数（recurrent: m-1 截到 N；
+        // dsv4 平面: min(N, m)），比它更深的平面在 blob 里是未初始化/陈旧的，不写别名，
+        // 恢复端的 seq_rm 也按 seq_rs_planes 拒绝越界回滚（只能退到 tiered 重放）。
+        // 父 blob 已同步落库，别名随后同步写，顺序有保证；父 blob 本身不重复上传。
+        const auto probes = kvo::probe_keys(toks, kvo::g_cfg.chunk_size);
+        const int n_alias = kvo::store_aliases(probes, n, valid_d, kvo::g_cfg.chunk_size, key);
+        if (n_alias > 0) {
+            SLT_INF(slot, "kv offload: exported %d history-plane aliases for prefixes %d..%d "
+                    "(valid planes %d/%d)\n",
+                    n_alias, n - n_alias, n - 1, valid_d, (int) kvo::g_cfg.rs_snapshots);
+        }
+    }
+
     void kvo_export_opaque_direct(server_slot & slot) {
         if (slot.prompt.tokens.has_mtmd) {
             return; // multimodal chunks are not representable in the text hash
@@ -4626,50 +4847,74 @@ private:
             return; // this exact prefix is already on the node
         }
 
-        const int64_t t_start = ggml_time_us();
         std::vector<uint8_t> blob;
         if (!kvo::state_get(slot.ctx_tgt, slot.id, "whole", blob) || blob.empty()) {
             SLT_WRN(slot, "kv offload: opaque direct export failed at %d tokens\n", n);
             return;
         }
-        const size_t nbytes = blob.size();
 
         kvo::chunk_meta meta;
         meta.block    = 0;          // not a chunk: one object covers the whole prefix
         meta.pos0     = 0;
         meta.pos1     = n;
         meta.n_tokens = n;
+        kvo_store_whole_and_aliases(slot, toks, key, std::move(blob), meta, true);
+    }
 
-        if (kvo::g_cfg.async_store) {
-            kvo::store_chunk_async(key, std::move(blob), meta);
-            SLT_INF(slot, "kv offload: serialized 1 opaque object (%d tokens, %.1f MiB) in %.1f ms, "
-                    "upload queued async\n",
-                    n, nbytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
-        } else {
-            const bool stored = kvo::store_chunk(key, blob, meta);
-            SLT_INF(slot, "kv offload: exported 1 opaque object (%d tokens, %.1f MiB) in %.1f ms (sync, %s)\n",
-                    n, nbytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
-                    stored ? "ok" : "failed");
+    // KVOF v3.2.0 (merged): history-plane export on the tiered hybrid path.
+    //
+    // v3.2.2 moved qwen4exp from opaque_direct to the tiered path (ranged seq_cp,
+    // per-chunk attention + window state). The history-plane mechanism still
+    // applies to any hybrid context started with --rs-snapshots N > 0: at the prompt
+    // boundary the slot sequence is exactly [0, n_prompt), so one state_get("whole")
+    // carries attention + recurrent + indexer state and the RSPL trailer with the
+    // planes the last ubatch actually computed. Store it as one whole-prefix object
+    // plus the aliases for those valid planes (kvo_store_whole_and_aliases); the
+    // tiered attn/window objects are written
+    // unchanged. Restores find the whole object / alias in kvo_restore_history_plane
+    // before falling back to the chunked tiered restore. With rs_snapshots == 0
+    // nothing here runs and tiered traffic is byte-for-byte the old path.
+    void kvo_export_history_tiered(server_slot & slot) {
+        if (!history_planes_active()) {
+            return;
         }
-
-        // KVOF v3.2.0：历史平面别名。blob 里已经带了 (1+N) 份平面，plane d 就是
-        // 位置 n-d 的状态；再为 n-1 .. n-N 这 N 个前缀写一个"指针对象"，指向父
-        // blob + 平面号。这样跨请求只共享前 n-d 个 token 时（尾部不同）也能命中，
-        // 恢复后回滚 d 个 token，重放量从"整段 prompt"降到"d + 新尾部"。
-        // 别名在父 blob 之后同步写，保证顺序；父 blob 本身不重复上传。
-        // 只在 hybrid（attention + recurrent 子缓存）上写别名：那里的 seq_rm 截断
-        // attention KV、recurrent 走 rs_idx 平面，两者都精确。DSV4 的压缩 KV 行
-        // 按 ratio 分块，回滚跨越块边界会留下过期块（引擎已知限制），因此 dsv4
-        // 只保留整段 + 平面 trailer，不启用别名。
-        if (kvo::g_cfg.rs_snapshots > 0 && kvo::g_cfg.has_recurrent) {
-            const auto probes = kvo::probe_keys(toks, kvo::g_cfg.chunk_size);
-            const int min_len = kvo::g_cfg.chunk_size;
-            const int n_alias = kvo::store_aliases(probes, n, kvo::g_cfg.rs_snapshots, min_len, key);
-            if (n_alias > 0) {
-                SLT_INF(slot, "kv offload: exported %d history-plane aliases for prefixes %d..%d\n",
-                        n_alias, n - n_alias, n - 1);
-            }
+        if (slot.prompt.tokens.has_mtmd) {
+            return;
         }
+        const int n = slot.prompt.n_tokens();
+        const int n_prompt = slot.task ? slot.task->n_tokens() : n;
+        const int C = kvo::g_cfg.chunk_size;
+        // Only the prompt-boundary call site: the slot must hold exactly the prompt
+        // (no generated token yet) and the prefix must be worth an object.
+        if (n_prompt < C || n_prompt != n) {
+            return;
+        }
+        std::vector<llama_token> toks((size_t) n_prompt);
+        for (int i = 0; i < n_prompt; i++) {
+            toks[i] = slot.prompt.tokens[i];
+        }
+        const std::string key = kvo::whole_key(toks);
+        if (key.empty()) {
+            return;
+        }
+        std::vector<std::string> probe_one{key};
+        int have = 0;
+        if (kvo::lookup_longest(probe_one, have) && have == 1) {
+            return; // already on the node
+        }
+        std::vector<uint8_t> blob;
+        if (!kvo::state_get(slot.ctx_tgt, slot.id, "whole", blob) || blob.empty()) {
+            SLT_WRN(slot, "kv offload: history-plane whole-state export failed at %d tokens\n", n_prompt);
+            return;
+        }
+        kvo::chunk_meta meta;
+        meta.block    = 0;
+        meta.pos0     = 0;
+        meta.pos1     = n_prompt;
+        meta.n_tokens = n_prompt;
+        // async is fine when no aliases are due; kvo_store_whole_and_aliases forces
+        // the parent upload synchronous itself whenever aliases follow
+        kvo_store_whole_and_aliases(slot, toks, key, std::move(blob), meta, true);
     }
 
     void update_slots() {
@@ -5071,12 +5316,18 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                // A full rejection rewinds as many tokens as the draft ubatch
+                // computed. The recurrent snapshot contract only keeps m-1 planes
+                // for an m-token ubatch, so a recurrent (and possibly native dsv4)
+                // target context can never rewind the whole draft through seq_rm:
+                // keep a checkpoint for it. Use the same predicate as the accept
+                // site so a rollback never expects a checkpoint that was skipped.
+                const bool use_ckpt_tgt = spec_rollback_needs_ckpt(slot, (uint32_t) draft.size());
 
                 const bool use_ckpt_dft =
-                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
+                   (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                    (draft.size() > llama_n_rs_seq(ctx_dft) ||
+                     (llama_memory_has_recurrent(ctx_dft) && !draft.empty())));
 
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
@@ -6130,6 +6381,9 @@ private:
                 if (kvo::g_cfg.enabled && kvo::g_cfg.m == kvo::mode::tiered &&
                         kvo::g_cfg.has_recurrent) {
                     kvo_export_tiered_window(slot);
+                    if (kvo::g_cfg.rs_snapshots > 0) {
+                        kvo_export_history_tiered(slot);
+                    }
                 }
 
                 // prompt evaluated for next-token prediction
@@ -6238,9 +6492,7 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rollback > llama_n_rs_seq(ctx_tgt));
+                const bool use_ckpt_tgt = spec_rollback_needs_ckpt(slot, n_rollback);
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {

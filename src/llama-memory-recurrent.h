@@ -77,7 +77,26 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // Valid snapshot depth of the frame written by the last ubatch: memory plane p
+    // holds the state at (end of that ubatch - p) for 0 <= p <= rs_valid[seq]; deeper
+    // planes are stale (not computed by the last ubatch). Per seq_rm / note_ubatch.
+    std::vector<uint32_t> rs_valid;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
+
+    // Number of valid spare rollback planes for seq_id relative to its current
+    // position, i.e. how many planes a whole-state export of this sequence carries
+    // in the RSPL trailer. With a pending rollback (rs_idx = d) the current state is
+    // plane d and only planes d+1..rs_valid remain usable as history, so this is
+    // min(n_rs_seq, rs_valid - d); otherwise min(n_rs_seq, rs_valid).
+    // A partial seq_rm rollback may rewind at most this many tokens and a blob
+    // written now restores only that many spare planes.
+    uint32_t seq_rs_planes(llama_seq_id seq_id) const;
+
+    // record the snapshot depth left by the ubatch that was just applied
+    // (call after find_slot, before the graph runs; see ggml_gated_delta_net's
+    // snapshot contract: m <= K = n_rs_seq + 1 writes slots 0..m-1, m > K only slot 0)
+    void note_ubatch(const llama_ubatch & ubatch);
 
     // computed before each graph build
     uint32_t n = 0;
@@ -143,7 +162,7 @@ private:
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
-    void state_read_planes(llama_io_read_i & io, llama_seq_id dest_seq_id, uint32_t cell_count);
+    uint32_t state_read_planes(llama_io_read_i & io, llama_seq_id dest_seq_id, uint32_t cell_count);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
