@@ -24,6 +24,8 @@ static constexpr uint32_t DSV4_STATE_MODE_FULL     = 0;
 static constexpr uint32_t DSV4_STATE_MODE_PARTIAL  = 1;
 static constexpr uint32_t DSV4_K_CACHE_STATE_VER   = 2;
 static constexpr uint32_t DSV4_COMP_STATE_VER      = 1;
+static constexpr uint32_t DSV4_COMP_PLANE_MAGIC    = 0x4C505344; // 'DSPL'
+static constexpr uint32_t DSV4_COMP_PLANE_VER      = 1;
 
 static uint32_t dsv4_comp_size(uint32_t kv_size, uint32_t ratio) {
     return std::max<uint32_t>(1, (kv_size + ratio - 1)/ratio);
@@ -298,7 +300,8 @@ static void dsv4_state_read_tensor_streams(
         uint32_t          tensor_rows,
         uint32_t          n_rows,
         uint32_t          s0,
-        uint32_t          ns) {
+        uint32_t          ns,
+        const std::vector<uint32_t> * stream_ids = nullptr) {
     int32_t  type_i_ref;
     uint64_t ne0_ref;
     uint64_t rows_ref;
@@ -328,7 +331,11 @@ static void dsv4_state_read_tensor_streams(
     }
 
     for (uint32_t s = 0; s < ns; ++s) {
-        const size_t offset = (size_t) (s0 + s)*stream_stride;
+        const uint32_t stream = stream_ids ? (*stream_ids)[s] : s0 + s;
+        if ((int64_t) stream >= tensor->ne[2]) {
+            throw std::runtime_error("DSV4 state tensor stream out of range");
+        }
+        const size_t offset = (size_t) stream*stream_stride;
         io.read_tensor(tensor, offset, size);
     }
 }
@@ -1146,6 +1153,38 @@ void llama_dsv4_comp_state::state_write(
         dsv4_state_write_tensor_streams(io, layer.kv,    state_size, state_size, s0, ns, &stream_ids);
         dsv4_state_write_tensor_streams(io, layer.score, state_size, state_size, s0, ns, &stream_ids);
     }
+
+    // [TAG_DSV4_STATE_PLANES]
+    // The compressor keeps n_stream*(1 + n_rs_seq) planes of state: plane 0 is the
+    // current state, plane d is the state as of d tokens before the end of the last
+    // ubatch. The section above serializes exactly one of them - the one rs_idx
+    // selects - so a restore leaves the spare planes at whatever the destination
+    // buffer contained, and the first rollback after a restore reads garbage.
+    // Carry them in a self-describing trailer. Layout is unchanged when the caller
+    // never asked for snapshots (n_rs_seq == 0), so old blobs keep restoring.
+    if (n_rs_seq > 0) {
+        const uint32_t trailer_magic = DSV4_COMP_PLANE_MAGIC;
+        const uint32_t trailer_ver   = DSV4_COMP_PLANE_VER;
+
+        io.write(&trailer_magic, sizeof(trailer_magic));
+        io.write(&trailer_ver,   sizeof(trailer_ver));
+        io.write(&n_rs_seq,      sizeof(n_rs_seq));
+        io.write(&ns,            sizeof(ns));
+
+        for (uint32_t p = 1; p <= n_rs_seq; ++p) {
+            std::vector<uint32_t> plane_ids(ns);
+            for (uint32_t s = 0; s < ns; ++s) {
+                plane_ids[s] = p*n_stream + s0 + s;
+            }
+
+            for (const auto & layer : layers) {
+                io.write(&layer.il, sizeof(layer.il));
+
+                dsv4_state_write_tensor_streams(io, layer.kv,    state_size, state_size, s0, ns, &plane_ids);
+                dsv4_state_write_tensor_streams(io, layer.score, state_size, state_size, s0, ns, &plane_ids);
+            }
+        }
+    }
 }
 
 void llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1187,6 +1226,44 @@ void llama_dsv4_comp_state::state_read(llama_io_read_i & io, llama_seq_id seq_id
 
         dsv4_state_read_tensor_streams(io, layer.kv,    state_size, state_size, s0, ns);
         dsv4_state_read_tensor_streams(io, layer.score, state_size, state_size, s0, ns);
+    }
+
+    // [TAG_DSV4_STATE_PLANES] spare rollback planes, see state_write
+    if (n_rs_seq > 0) {
+        uint32_t trailer_magic;
+        uint32_t trailer_ver;
+        uint32_t n_planes;
+        uint32_t ns_ref;
+
+        io.read(&trailer_magic, sizeof(trailer_magic));
+        io.read(&trailer_ver,   sizeof(trailer_ver));
+        io.read(&n_planes,      sizeof(n_planes));
+        io.read(&ns_ref,        sizeof(ns_ref));
+
+        if (trailer_magic != DSV4_COMP_PLANE_MAGIC || trailer_ver != DSV4_COMP_PLANE_VER) {
+            throw std::runtime_error("DSV4 compressor plane trailer mismatch");
+        }
+        if (n_planes != n_rs_seq || ns_ref != ns) {
+            throw std::runtime_error("DSV4 compressor plane count mismatch");
+        }
+
+        for (uint32_t p = 1; p <= n_planes; ++p) {
+            std::vector<uint32_t> plane_ids(ns);
+            for (uint32_t s = 0; s < ns; ++s) {
+                plane_ids[s] = p*n_stream + s0 + s;
+            }
+
+            for (const auto & layer : layers) {
+                uint32_t il_ref;
+                io.read(&il_ref, sizeof(il_ref));
+                if (il_ref != layer.il) {
+                    throw std::runtime_error("DSV4 compressor plane layer id mismatch");
+                }
+
+                dsv4_state_read_tensor_streams(io, layer.kv,    state_size, state_size, s0, ns, &plane_ids);
+                dsv4_state_read_tensor_streams(io, layer.score, state_size, state_size, s0, ns, &plane_ids);
+            }
+        }
     }
 }
 

@@ -114,6 +114,14 @@ struct config {
     // 本进程的 SWA 缓存几何指纹串（与 fp_src 里的 swageom 相同）。
     // restore miss 时随 INF 日志输出，便于跨进程比对两侧几何。
     std::string          swa_geom;
+
+    // KVOF v3.2.0 历史平面：上下文用 --rs-snapshots N 建时，recurrent/压缩态里
+    // 有 (1+N) 份平面（plane d = 末尾往前 d 个 token 的状态）。N > 0 时导出把
+    // 全部平面写进 blob（见 src/llama-memory-recurrent.cpp [TAG_RS_STATE_PLANES]），
+    // 客户端再为长度 n-d（d = 1..N）的前缀写一个 alias 对象（指向父 blob + 平面号）。恢复端
+    // 命中最长前缀后可以顺带回滚 d 个 token，把"只能整段命中"放宽到"尾部 d 个
+    // token 以内可复用"，有界重放从整段降到 d。
+    int                  rs_snapshots = 0;
 };
 
 extern config g_cfg;
@@ -177,6 +185,30 @@ std::vector<probe> probe_keys(const std::vector<llama_token> & tokens, int chunk
 
 // key for exactly tokens[0, tokens.size())
 std::string whole_key(const std::vector<llama_token> & tokens);
+
+// KVOF v3.2.0 历史平面 alias。导出一个长度 n 的 opaque blob 时，客户端另外写
+// n-1 .. n-N 这 N 个"别名对象"，每个对象只存 {父键, 平面号 d, 父长度}，指向
+// 同一个父 blob。别名键由前缀链哈希加域分离标签派生，不会与整段对象键冲突；
+// 值为 {父键, d, 父长度}，恢复时先取父 blob，再回滚 d 个 token。
+struct alias_ref {
+    std::string parent_key;
+    int         plane  = 0; // d: 回滚 token 数，父状态的位置是 L + d
+    int         n_parent = 0;
+};
+
+bool         is_alias_blob(const std::vector<uint8_t> & blob);
+std::string  alias_key(const std::string & prefix_key);
+
+// 为 tokens[0, n-d)（d = 1..max_d）写别名对象。n-d 必须 >= min_len。
+// 每写一个别名只是一次小 PUT，父 blob 不重复上传。
+int          store_aliases(const std::vector<probe> & probes, int n, int max_d,
+                           int min_len, const std::string & parent_key);
+
+// 在 probes（覆盖 tokens 的每一个前缀长度）的尾部 max_d 个长度里找最长的别名命中。
+// 命中时 best_len = 前缀长度，ref 给出父 blob 与回滚量。
+bool lookup_alias(const std::vector<probe> & probes, int max_d, int & best_len, alias_ref & ref);
+
+bool parse_alias(const std::vector<uint8_t> & blob, alias_ref & ref);
 
 // v3 tiered keyspaces: attention chunks (long TTL) and recurrent window (short TTL)
 std::vector<std::string> tiered_attn_keys(const std::vector<llama_token> & tokens, int chunk_size);

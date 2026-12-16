@@ -418,10 +418,124 @@ struct case_shared_seq_reserve : ctx_test {
     }
 };
 
+// [TAG_RS_STATE_PLANES] the blob carries the rollback snapshot planes, so a restored
+// context can rewind within n_rs_seq tokens of the saved position. Without the plane
+// trailer the destination keeps whatever its buffers held (zeros for a fresh context)
+// and the replay below diverges immediately.
+struct case_rollback_after_restore : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "rollback-after-restore"; }
+
+    const char * description() const override {
+        return "a restored state can be rolled back, and the replay matches a context that stopped there";
+    }
+
+    case_result run(model_run & mr) const override {
+        const llama_vocab * vocab   = llama_model_get_vocab(mr.model);
+        const int           n_vocab = llama_vocab_n_tokens(vocab);
+
+        constexpr uint32_t n_rollback = 3;
+
+        const auto make_rs_ctx = [&]() {
+            ctx_opts opts;
+            opts.n_seq_max = 1;
+            opts.n_rs_seq  = 8;
+            return mr.ctx(opts);
+        };
+
+        llama_context_ptr ctx_src = make_rs_ctx();
+        llama_context_ptr ctx_dst = make_rs_ctx();
+        llama_context_ptr ctx_ref = make_rs_ctx();
+        if (!ctx_src || !ctx_dst || !ctx_ref) {
+            return case_result::fail();
+        }
+
+        const uint32_t n_rs_seq = llama_n_rs_seq(ctx_src.get());
+        if (n_rs_seq == 0) {
+            return case_result::skip("n_rs_seq is disabled");
+        }
+        if (n_rs_seq < n_rollback) {
+            return case_result::skip("n_rs_seq is too small");
+        }
+
+        llama_tokens tokens;
+        if (!mr.has_vocab()) {
+            tokens = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        } else {
+            tokens = common_tokenize(ctx_src.get(), "The quick brown fox jumps over the lazy dog", true);
+        }
+        if (tokens.empty()) {
+            TLOG_ERR("%s: not enough prompt tokens\n", __func__);
+            return case_result::fail();
+        }
+        tokens.resize(n_rs_seq + 1, tokens.back());
+
+        // the whole prompt goes through one ubatch, so every snapshot plane holds a
+        // state that the graph computed in this very decode
+        const llama_pos rollback_pos = (llama_pos) tokens.size() - n_rollback;
+
+        std::vector<uint8_t> state;
+        if (!decode_tokens(ctx_src.get(), tokens) ||
+            !get_seq_state(ctx_src.get(), 0, 0, state)) {
+            TLOG_ERR("%s: failed to decode or save the prompt\n", __func__);
+            return case_result::fail();
+        }
+
+        if (!set_seq_state(ctx_dst.get(), 0, 0, state)) {
+            TLOG_ERR("%s: failed to restore the state\n", __func__);
+            return case_result::fail();
+        }
+
+        // the restored context must still own the snapshots that were exported with it
+        if (!llama_memory_seq_rm(llama_get_memory(ctx_dst.get()), 0, rollback_pos, -1)) {
+            TLOG_ERR("%s: rollback after restore was refused\n", __func__);
+            return case_result::fail();
+        }
+
+        // reference: never went past the rollback point
+        if (!decode_tokens(ctx_ref.get(), llama_tokens(tokens.begin(), tokens.begin() + rollback_pos))) {
+            TLOG_ERR("%s: failed to decode the reference prefix\n", __func__);
+            return case_result::fail();
+        }
+
+        // the restored plane and the reference state come from the same arithmetic, so
+        // the first replayed token must match exactly
+        constexpr float nmse_eps = 0.0f;
+
+        for (uint32_t i = 0; i < n_rollback; ++i) {
+            const llama_pos pos = rollback_pos + i;
+            if (!decode_one(ctx_dst.get(), tokens[pos], pos) ||
+                !decode_one(ctx_ref.get(), tokens[pos], pos)) {
+                TLOG_ERR("%s: replay failed at position %d\n", __func__, pos);
+                return case_result::fail();
+            }
+
+            const float * logits_dst = llama_get_logits_ith(ctx_dst.get(), 0);
+            const float * logits_ref = llama_get_logits_ith(ctx_ref.get(), 0);
+            if (logits_dst == nullptr || logits_ref == nullptr) {
+                TLOG_ERR("%s: missing replay logits at position %d\n", __func__, pos);
+                return case_result::fail();
+            }
+
+            const logits_diff diff = compare_logits(logits_dst, logits_ref, n_vocab);
+            CTX_REQUIRE(diff.nmse() <= nmse_eps,
+                    "replay after restore mismatch at position " + std::to_string(pos) +
+                    ", max diff " + std::to_string(diff.diff_max) + ", nmse " + std::to_string(diff.nmse()));
+        }
+
+        TLOG_INF("%s: restored context rolled back %u tokens and replayed them exactly\n",
+                __func__, n_rollback);
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
     cases.push_back(std::make_unique<case_rollback>());
+    cases.push_back(std::make_unique<case_rollback_after_restore>());
     cases.push_back(std::make_unique<case_multi_seq_split_replay>());
     cases.push_back(std::make_unique<case_shared_seq_reserve>());
 

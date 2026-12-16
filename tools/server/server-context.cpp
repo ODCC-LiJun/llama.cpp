@@ -1548,6 +1548,14 @@ private:
                 kvo::g_cfg.window_ttl    = params_base.kvo_window_ttl;
                 kvo::g_cfg.replay_tokens = params_base.kvo_replay_tokens;
                 kvo::g_cfg.snapshots     = params_base.kvo_snapshots;
+                // KVOF v3.2.0：上下文里实际可用的回滚平面数。它同时决定 blob 里
+                // 是否带平面 trailer（导出/恢复两侧必须一致，否则导入干净失败）
+                // 和可以写多少个短前缀别名。
+                kvo::g_cfg.rs_snapshots  = (int) llama_n_rs_seq(ctx_tgt);
+                if (kvo::g_cfg.rs_snapshots > 0) {
+                    SRV_INF("kv offload: history planes enabled, %d rollback snapshots per seq\n",
+                            kvo::g_cfg.rs_snapshots);
+                }
             }
         }
 
@@ -3653,17 +3661,40 @@ private:
 
         const auto probes = kvo::probe_keys(toks, kvo::g_cfg.chunk_size);
         int L = 0;
-        if (!kvo::lookup_any(probes, L) || L <= n_past_in || L > n_total) {
+        const bool any_hit = kvo::lookup_any(probes, L);
+
+        // KVOF v3.2.0：历史平面别名。出口是"最长前缀"，它可能来自
+        //   a) 整段对象：键就是 tokens[0, L) 的链哈希，blob 的平面 0 就是位置 L；
+        //   b) 别名对象：指向一个更长的父 blob + 平面 d，恢复后要回滚 d 个 token。
+        // 两者都命中时取更长的 L（重放更少）。
+        int alias_len = 0;
+        kvo::alias_ref alias;
+        const bool alias_hit = kvo::g_cfg.rs_snapshots > 0 && kvo::g_cfg.has_recurrent &&
+            kvo::lookup_alias(probes, kvo::g_cfg.rs_snapshots, alias_len, alias);
+
+        bool use_alias = false;
+        if (alias_hit && alias_len > n_past_in && alias_len <= n_total && (!any_hit || alias_len > L)) {
+            use_alias = true;
+            L = alias_len;
+        }
+
+        if ((!use_alias && !any_hit) || L <= n_past_in || L > n_total) {
             return n_past_in;
         }
 
         const std::string key = kvo::whole_key(llama_tokens(toks.begin(), toks.begin() + L));
 
-        SLT_INF(slot, "kv offload: opaque hit at %d/%d tokens (in-process n_past = %d)\n",
-                L, n_total, n_past_in);
+        if (use_alias) {
+            SLT_INF(slot, "kv offload: history-plane alias hit at %d/%d tokens (parent %d, rollback %d, "
+                    "in-process n_past = %d)\n",
+                    L, n_total, alias.n_parent, alias.plane, n_past_in);
+        } else {
+            SLT_INF(slot, "kv offload: opaque hit at %d/%d tokens (in-process n_past = %d)\n",
+                    L, n_total, n_past_in);
+        }
 
         std::vector<uint8_t> blob;
-        if (!kvo::fetch_chunk(key, blob)) {
+        if (!kvo::fetch_chunk(use_alias ? alias.parent_key : key, blob)) {
             SLT_WRN(slot, "%s", "kv offload: opaque fetch failed, recomputing");
             return n_past_in;
         }
@@ -3679,6 +3710,20 @@ private:
                 SLT_WRN(slot, "%s", "kv offload: opaque direct state write failed, recomputing");
                 slot.mem.seq_rm(slot.id, 0, -1);
                 return 0;
+            }
+
+            // KVOF v3.2.0：别名恢复落在父状态的位置 n_parent 上，回滚 plane 个 token
+            // 才是 tokens[0, L) 的状态。回滚走内存自己的 rs 机制：seq_rm(p0 = L, -1)
+            // 把 rs_idx 置为 plane，下一个 ubatch 的图把该平面搬到当前平面。
+            // blob 里带了全部平面（[TAG_RS_STATE_PLANES]），所以这一步是精确的；
+            // 没有带平面时（rs_snapshots = 0）永远不会走到这里。
+            if (use_alias) {
+                const bool rolled = llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, L, -1);
+                if (!rolled) {
+                    SLT_WRN(slot, "kv offload: history-plane rollback to %d refused, recomputing\n", L);
+                    slot.mem.seq_rm(slot.id, 0, -1);
+                    return 0;
+                }
             }
         } else {
             // Same two-step dance as the chunked path: state read clears the destination
@@ -4605,6 +4650,25 @@ private:
             SLT_INF(slot, "kv offload: exported 1 opaque object (%d tokens, %.1f MiB) in %.1f ms (sync, %s)\n",
                     n, nbytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
                     stored ? "ok" : "failed");
+        }
+
+        // KVOF v3.2.0：历史平面别名。blob 里已经带了 (1+N) 份平面，plane d 就是
+        // 位置 n-d 的状态；再为 n-1 .. n-N 这 N 个前缀写一个"指针对象"，指向父
+        // blob + 平面号。这样跨请求只共享前 n-d 个 token 时（尾部不同）也能命中，
+        // 恢复后回滚 d 个 token，重放量从"整段 prompt"降到"d + 新尾部"。
+        // 别名在父 blob 之后同步写，保证顺序；父 blob 本身不重复上传。
+        // 只在 hybrid（attention + recurrent 子缓存）上写别名：那里的 seq_rm 截断
+        // attention KV、recurrent 走 rs_idx 平面，两者都精确。DSV4 的压缩 KV 行
+        // 按 ratio 分块，回滚跨越块边界会留下过期块（引擎已知限制），因此 dsv4
+        // 只保留整段 + 平面 trailer，不启用别名。
+        if (kvo::g_cfg.rs_snapshots > 0 && kvo::g_cfg.has_recurrent) {
+            const auto probes = kvo::probe_keys(toks, kvo::g_cfg.chunk_size);
+            const int min_len = kvo::g_cfg.chunk_size;
+            const int n_alias = kvo::store_aliases(probes, n, kvo::g_cfg.rs_snapshots, min_len, key);
+            if (n_alias > 0) {
+                SLT_INF(slot, "kv offload: exported %d history-plane aliases for prefixes %d..%d\n",
+                        n_alias, n - n_alias, n - 1);
+            }
         }
     }
 

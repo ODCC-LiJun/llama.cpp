@@ -767,6 +767,199 @@ std::vector<probe> probe_keys(const std::vector<llama_token> & tokens, int chunk
     return ps;
 }
 
+// ------------------------------------------------------- v3.2.0 history-plane aliases
+//
+// An opaque object covers one exact prefix [0, n). Restoring a shorter prefix used to
+// be impossible: the stored state is the state at n, and nothing in it knows what the
+// state looked like at n-1. A context built with --rs-snapshots N does know: it keeps
+// (1+N) planes of its recurrent/compressed state, and plane d IS the state at n-d
+// (the engine's own rollout path uses exactly those planes, see
+// src/llama-memory-recurrent.cpp [TAG_RS_STATE_PLANES]).
+//
+// So exporting now also writes N tiny alias objects at the prefix lengths n-1 .. n-N.
+// Each alias is a pointer, not a copy: {parent key, plane d, parent length}. A request
+// whose prompt diverges from the parent at n-d probes length n-d, hits the alias,
+// fetches the parent blob once, restores it and then rewinds d tokens - the state at
+// n-d is then exact by construction, and only d tokens plus the new tail are replayed.
+//
+// Alias keys are domain-separated ('alias' + the chained prefix hash) so they can never
+// overwrite a real whole-prefix object at the same length.
+static constexpr uint32_t KVO_ALIAS_MAGIC   = 0x414F564B; // 'KVOA'
+static constexpr uint32_t KVO_ALIAS_VERSION = 1;
+
+std::string alias_key(const std::string & prefix_key) {
+    std::string src = "kvof-alias-v1|";
+    src += prefix_key;
+    uint8_t out[32];
+    sha256_ctx ctx;
+    sha256_init(ctx);
+    sha256_update(ctx, src.data(), src.size());
+    sha256_final(ctx, out);
+    return to_hex(out, 32);
+}
+
+static std::vector<uint8_t> alias_blob(const std::string & parent_key, int plane, int n_parent) {
+    std::vector<uint8_t> out(4 + 4 + 4 + 4 + parent_key.size());
+    uint8_t * p = out.data();
+    auto put = [&](uint32_t v) { memcpy(p, &v, sizeof(v)); p += sizeof(v); };
+
+    put(KVO_ALIAS_MAGIC);
+    put(KVO_ALIAS_VERSION);
+    put((uint32_t) plane);
+    put((uint32_t) n_parent);
+    memcpy(p, parent_key.data(), parent_key.size());
+    return out;
+}
+
+bool is_alias_blob(const std::vector<uint8_t> & blob) {
+    uint32_t magic = 0;
+    if (blob.size() < 16) {
+        return false;
+    }
+    memcpy(&magic, blob.data(), sizeof(magic));
+    return magic == KVO_ALIAS_MAGIC;
+}
+
+bool parse_alias(const std::vector<uint8_t> & blob, alias_ref & ref) {
+    if (!is_alias_blob(blob)) {
+        return false;
+    }
+
+    uint32_t magic, version, plane, n_parent;
+    memcpy(&magic,    blob.data() + 0,  4);
+    memcpy(&version,  blob.data() + 4,  4);
+    memcpy(&plane,    blob.data() + 8,  4);
+    memcpy(&n_parent, blob.data() + 12, 4);
+
+    if (magic != KVO_ALIAS_MAGIC || version != KVO_ALIAS_VERSION) {
+        return false;
+    }
+    if (blob.size() != 16 + 64) {
+        return false;
+    }
+
+    ref.parent_key.assign((const char *) blob.data() + 16, 64);
+    ref.plane    = (int) plane;
+    ref.n_parent = (int) n_parent;
+    return ref.plane > 0 && ref.n_parent > ref.plane;
+}
+
+int store_aliases(const std::vector<probe> & probes, int n, int max_d,
+                  int min_len, const std::string & parent_key) {
+    if (!g_cfg.enabled || parent_key.empty() || max_d <= 0) {
+        return 0;
+    }
+
+    int stored = 0;
+    for (int d = 1; d <= max_d; d++) {
+        const int len = n - d;
+        if (len < min_len || len <= 0 || len >= (int) probes.size()) {
+            continue;
+        }
+
+        const std::string key = alias_key(probes[len - 1].key);
+        const auto blob = alias_blob(parent_key, d, n);
+
+        chunk_meta meta;
+        meta.block    = 0;
+        meta.pos0     = 0;
+        meta.pos1     = len;
+        meta.n_tokens = len;
+
+        // aliases are pointers: never compress them, keep them out of the async queue
+        // so the parent PUT and its aliases are ordered
+        if (store_chunk(key, blob, meta)) {
+            stored++;
+        }
+    }
+    return stored;
+}
+
+bool lookup_alias(const std::vector<probe> & probes, int max_d, int & best_len, alias_ref & ref) {
+    best_len = 0;
+    if (!g_cfg.enabled || probes.empty() || max_d <= 0) {
+        return false;
+    }
+
+    // Every prefix length, for the same reason probe_keys() does it: the divergence
+    // point between two prompts is arbitrary, and an alias written at length L is
+    // exactly the object a request that diverges at L must find. Limiting this to the
+    // request's own tail lengths would only work when the new prompt is *shorter*
+    // than the parent, which is not the interesting case.
+    nlohmann::json req;
+    req["mode"] = "any";
+    auto & arr = req["hashes"] = nlohmann::json::array();
+    std::vector<int> lens;
+    lens.reserve(probes.size());
+    for (const auto & p : probes) {
+        arr.push_back(alias_key(p.key));
+        lens.push_back(p.n_tokens);
+    }
+    if (lens.empty()) {
+        return false;
+    }
+
+    std::vector<int> hits;
+    {
+        // fetch_chunk() takes the same client mutex, so the lock must not be held
+        // across it: scope the lookup instead of holding it for the whole body
+        std::lock_guard<std::mutex> lock(g_cli_mutex);
+        auto res = client().Post("/v1/lookup", req.dump(), "application/json");
+        if (!res || res->status != 200) {
+            return false;
+        }
+
+        try {
+            auto j = nlohmann::json::parse(res->body);
+            if (j.contains("hits")) {
+                for (const auto & h : j["hits"]) {
+                    hits.push_back(h.get<int>());
+                }
+            } else {
+                const int longest = j.value("longest", 0);
+                if (longest > 0 && longest <= (int) lens.size()) {
+                    hits.push_back(longest - 1);
+                }
+            }
+        } catch (...) {
+            return false;
+        }
+    }
+
+    if (hits.empty()) {
+        return false;
+    }
+
+    // longest prefix wins: it replays the fewest tokens
+    int best_idx = -1;
+    for (int idx : hits) {
+        if (idx >= 0 && idx < (int) lens.size() && (best_idx < 0 || lens[idx] > lens[best_idx])) {
+            best_idx = idx;
+        }
+    }
+    if (best_idx < 0) {
+        return false;
+    }
+
+    const std::string key = alias_key(probes[lens[best_idx] - 1].key);
+    std::vector<uint8_t> blob;
+    if (!fetch_chunk(key, blob) || !parse_alias(blob, ref)) {
+        return false;
+    }
+    if (ref.n_parent != lens[best_idx] + ref.plane) {
+        return false;
+    }
+    // a plane this context does not have would require a wider blob layout than the
+    // one this build writes; the state load would fail anyway, but refuse it here so
+    // the caller falls back to other candidates instead of a doomed fetch
+    if (ref.plane > max_d) {
+        return false;
+    }
+
+    best_len = lens[best_idx];
+    return true;
+}
+
 bool lookup_longest(const std::vector<std::string> & keys, int & longest) {
     longest = 0;
     if (!g_cfg.enabled || keys.empty()) {
