@@ -93,11 +93,8 @@ struct config {
     // 导出/导入路径都会 GGML_ABORT，因此客户端退化为“不卸载”（全量重算），
     // 而不是崩溃。
     bool                 partial_seq_cp_safe = true;
-    // --rs-snapshots > 0 keeps a rollback plane index (rs_idx) that is not part
-    // of the exported blob; a state exported from plane k would be restored as
-    // plane 0 (right position, wrong content, every check passes). Exports are
-    // refused in that configuration.
-    bool                 rs_idx_unsafe = false;
+    // KVOF v3.2.0：--rs-snapshots > 0 的 blob 自带全部回滚平面（RSPL/DSPL trailer），
+    // v3.1.5 的导出禁令（rs_idx_unsafe）已随合并解除，不再有该字段。
 
     // KVOF v3.1.4 direct opaque：partial_seq_cp_safe == false 的架构不再只能
     // 全量重算。整序列 blob 的 state_get/state_set（flags = 0）不经过任何

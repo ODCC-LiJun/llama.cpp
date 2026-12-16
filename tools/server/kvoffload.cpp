@@ -466,18 +466,14 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
     g_cfg.window_ram_only = true;
     g_cfg.has_recurrent   = has_recurrent;
 
-    // --rs-snapshots > 0 lets a partial seq_rm roll the recurrent state back to
-    // an earlier plane and leaves rs_idx[seq] != 0. The blob does not carry that
-    // index and state_read forces plane 0, so an object exported from plane k
-    // would be restored as plane 0: position checks pass, content is from another
-    // point in the sequence. Refuse to export in that configuration (misses are
-    // safe, silent wrong state is not). The flag is per-process and affects only
-    // the recurrent sub-cache, so reads of objects written without it stay valid.
+    // KVOF v3.2.0 (merged): --rs-snapshots > 0 is supported. The rollback planes
+    // travel inside the exported blob (recurrent RSPL trailer, dsv4 DSPL trailer)
+    // and a restore rewinds with seq_rm instead of forcing plane 0. The v3.1.5
+    // export refusal (rs_idx_unsafe) existed only because the blob used to carry
+    // a single plane, so it is lifted here.
     if (n_rs_seq > 0) {
-        g_cfg.rs_idx_unsafe = true;
-        fprintf(stderr, "%s: --rs-snapshots %d is not compatible with kv offload: the rollback "
-                "plane index is not part of the exported blob, so exports are disabled (restores "
-                "of existing objects remain valid)\n", __func__, n_rs_seq);
+        fprintf(stderr, "%s: --rs-snapshots %d: rollback planes travel in the exported blob, "
+                "exports enabled\n", __func__, n_rs_seq);
         fflush(stderr);
     }
 
@@ -1237,20 +1233,11 @@ bool state_set(llama_context * ctx, llama_seq_id seq, const char * kind,
     return llama_state_seq_set_data_ext(ctx, blob.data(), blob.size(), seq, flags) == blob.size();
 }
 
-// Exports are refused when the process keeps a rollback plane index that the blob
-// does not describe (see --rs-snapshots in init). Misses cost a re-prefill; a
-// state restored from the wrong plane costs correctness, silently.
+// KVOF v3.2.0 (merged): no rs_idx export ban. --rs-snapshots > 0 blobs carry the
+// rollback planes (RSPL / DSPL trailers), and the restore path rewinds through
+// seq_rm instead of forcing plane 0.
 static bool export_allowed() {
-    if (!g_cfg.rs_idx_unsafe) {
-        return true;
-    }
-    static std::atomic<int> n_logged{0};
-    if (n_logged.fetch_add(1) < 3) {
-        fprintf(stderr, "kv offload: export skipped: --rs-snapshots > 0 (rollback plane index is "
-                "not part of the blob; restoring it as plane 0 would be silently wrong)\n");
-        fflush(stderr);
-    }
-    return false;
+    return true;
 }
 
 // A chunk key is a prefix hash, so one key has exactly one native representation.
