@@ -12,10 +12,22 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
+
+#if !defined(_MSC_VER) && (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <immintrin.h>
+#include <cpuid.h>
+#define KVOF_SHA_NI_COMPILED 1
+#define KVOF_SHA_NI_TARGET __attribute__((target("sha,sse4.1,ssse3")))
+#else
+#define KVOF_SHA_NI_COMPILED 0
+#define KVOF_SHA_NI_TARGET
+#endif
 
 // ------------------------------------------------------------------ sha256
 
@@ -43,34 +55,220 @@ inline uint32_t rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32 - n));
 }
 
-void sha256_transform(sha256_ctx & ctx, const uint8_t * p) {
-    uint32_t m[64];
-    for (int i = 0; i < 16; i++) {
-        m[i] = (uint32_t(p[i*4]) << 24) | (uint32_t(p[i*4+1]) << 16) |
-               (uint32_t(p[i*4+2]) << 8) | uint32_t(p[i*4+3]);
+// A fetch worker verifies every chunk with sha256_hex; on the KVOF restore path
+// this hash was the hard serial ceiling: the old implementation fed the input
+// through a byte-at-a-time loop and ran one non-unrolled 64-round loop per block
+// (147 MiB/s on a Xeon E5-2697A v4, 95 ms per 14.68 MB chunk). Two changes:
+//   1. sha256_update() copies only the partial 64-byte tail and hands whole
+//      blocks to the compressor directly (no per-byte loop);
+//   2. the compressor is a fully unrolled scalar core, plus an x86 SHA-NI path
+//      selected at runtime. The SHA-NI path is compiled for GCC/Clang x86-64
+//      only (where it has been validated on real hardware); MSVC builds and
+//      CPUs without the extension always use the scalar core. sha256_backend()
+//      reports which core a process is actually running.
+// Both paths hash the same input through sha256_hex; sha256_selftest() below
+// runs the standard vectors (including multi-block inputs) on BOTH cores, since
+// a broken digest here is a wrong keyspace, not a wrong checksum.
+static void sha256_compress_scalar(uint32_t state[8], const uint8_t * p, size_t nblocks) {
+#define SHA256_RND(a,b,c,d,e,f,g,h,i) do { \
+        const uint32_t s1_  = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25); \
+        const uint32_t ch_  = (e & f) ^ (~e & g); \
+        const uint32_t t1_  = h + s1_ + ch_ + K256[i] + w[i]; \
+        const uint32_t s0_  = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22); \
+        const uint32_t maj_ = (a & b) ^ (a & c) ^ (b & c); \
+        h = g; g = f; f = e; e = d + t1_; d = c; c = b; b = a; a = t1_ + s0_ + maj_; \
+    } while (0)
+#define SHA256_R8(B) \
+    SHA256_RND(a,b,c,d,e,f,g,h,(B)+0); SHA256_RND(a,b,c,d,e,f,g,h,(B)+1); \
+    SHA256_RND(a,b,c,d,e,f,g,h,(B)+2); SHA256_RND(a,b,c,d,e,f,g,h,(B)+3); \
+    SHA256_RND(a,b,c,d,e,f,g,h,(B)+4); SHA256_RND(a,b,c,d,e,f,g,h,(B)+5); \
+    SHA256_RND(a,b,c,d,e,f,g,h,(B)+6); SHA256_RND(a,b,c,d,e,f,g,h,(B)+7)
+    uint32_t w[64];
+    for (; nblocks > 0; nblocks--, p += 64) {
+        for (int i = 0; i < 16; i++) {
+            w[i] = (uint32_t(p[i*4]) << 24) | (uint32_t(p[i*4+1]) << 16) |
+                   (uint32_t(p[i*4+2]) << 8) | uint32_t(p[i*4+3]);
+        }
+        for (int i = 16; i < 64; i++) {
+            const uint32_t s0 = rotr(w[i-15], 7) ^ rotr(w[i-15], 18) ^ (w[i-15] >> 3);
+            const uint32_t s1 = rotr(w[i-2], 17) ^ rotr(w[i-2], 19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        SHA256_R8(0);  SHA256_R8(8);  SHA256_R8(16); SHA256_R8(24);
+        SHA256_R8(32); SHA256_R8(40); SHA256_R8(48); SHA256_R8(56);
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
     }
-    for (int i = 16; i < 64; i++) {
-        const uint32_t s0 = rotr(m[i-15], 7) ^ rotr(m[i-15], 18) ^ (m[i-15] >> 3);
-        const uint32_t s1 = rotr(m[i-2], 17) ^ rotr(m[i-2], 19) ^ (m[i-2] >> 10);
-        m[i] = m[i-16] + s0 + m[i-7] + s1;
+#undef SHA256_R8
+#undef SHA256_RND
+}
+
+#if KVOF_SHA_NI_COMPILED
+static bool sha256_ni_supported() {
+    static const bool v = [] {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+            return false;
+        }
+        if ((ecx & (1u << 9)) == 0 || (ecx & (1u << 19)) == 0) {
+            return false; // SSSE3 + SSE4.1 required by the SHA-NI sequences
+        }
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        return (ebx & (1u << 29)) != 0; // SHA extensions
+    }();
+    return v;
+}
+
+static inline __m128i sha256_set2(uint64_t hi, uint64_t lo) {
+    return _mm_set_epi64x((long long) hi, (long long) lo);
+}
+
+KVOF_SHA_NI_TARGET
+static void sha256_compress_ni(uint32_t state[8], const uint8_t * data, size_t nblocks) {
+    // x86 SHA-NI SHA-256 compression. Message schedule held as four 128-bit
+    // vectors X0..X3 = W[4j..4j+3], rotated through MSG0..MSG3. The schedule is
+    // expanded on the fly: every 4 rounds consume the current vector and produce
+    // the next one (sha256msg2) after its sigma0 part was prepared 4 rounds
+    // earlier by sha256msg1. SHA256MSG1 needs the raw (not yet expanded) words,
+    // so the msg1 of a register is issued only after that register's last use as
+    // the alignr partner and as the msg2 suffix -- getting this ordering wrong
+    // yields a self-consistent but wrong digest (caught by sha256_selftest).
+    const __m128i MASK = _mm_set_epi64x(0x0c0d0e0f08090a0bULL, 0x0405060700010203ULL);
+    __m128i STATE0, STATE1;
+    __m128i MSG, TMP;
+    __m128i MSG0, MSG1, MSG2, MSG3;
+    __m128i ABEF_SAVE, CDGH_SAVE;
+
+    TMP    = _mm_loadu_si128((const __m128i *) &state[0]);
+    STATE1 = _mm_loadu_si128((const __m128i *) &state[4]);
+    TMP    = _mm_shuffle_epi32(TMP, 0xB1);          // CDAB
+    STATE1 = _mm_shuffle_epi32(STATE1, 0x1B);       // EFGH
+    STATE0 = _mm_alignr_epi8(TMP, STATE1, 8);       // ABEF
+    STATE1 = _mm_blend_epi16(STATE1, TMP, 0xF0);    // CDGH
+
+#define KVOF_SHA4(KHI, KLO, CUR) do { \
+        MSG = _mm_add_epi32((CUR), sha256_set2((KHI), (KLO))); \
+        STATE1 = _mm_sha256rnds2_epu32(STATE1, STATE0, MSG); \
+        MSG = _mm_shuffle_epi32(MSG, 0x0E); \
+        STATE0 = _mm_sha256rnds2_epu32(STATE0, STATE1, MSG); \
+    } while (0)
+
+    for (; nblocks > 0; nblocks--, data += 64) {
+        ABEF_SAVE = STATE0;
+        CDGH_SAVE = STATE1;
+
+        MSG0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (data +  0)), MASK);
+        MSG1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (data + 16)), MASK);
+        MSG2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (data + 32)), MASK);
+        MSG3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (data + 48)), MASK);
+
+        // rounds 0-3: X0
+        KVOF_SHA4(0xE9B5DBA5B5C0FBCFULL, 0x71374491428A2F98ULL, MSG0);
+        // rounds 4-7: X1; then P0 = msg1(X0, X1)
+        KVOF_SHA4(0xAB1C5ED5923F82A4ULL, 0x59F111F13956C25BULL, MSG1);
+        MSG0 = _mm_sha256msg1_epu32(MSG0, MSG1);
+        // rounds 8-11: X2; then P1 = msg1(X1, X2)
+        KVOF_SHA4(0x550C7DC3243185BEULL, 0x12835B01D807AA98ULL, MSG2);
+        MSG1 = _mm_sha256msg1_epu32(MSG1, MSG2);
+        // rounds 12-15: X3; complete X4 = W[16..19] into MSG0, then P2 = msg1(X2, X3)
+        KVOF_SHA4(0xC19BF1749BDC06A7ULL, 0x80DEB1FE72BE5D74ULL, MSG3);
+        TMP  = _mm_alignr_epi8(MSG3, MSG2, 4);
+        MSG0 = _mm_add_epi32(MSG0, TMP);
+        MSG0 = _mm_sha256msg2_epu32(MSG0, MSG3);
+        MSG2 = _mm_sha256msg1_epu32(MSG2, MSG3);
+        // rounds 16-19: X4; complete X5 into MSG1, then P3 = msg1(X3, X4)
+        KVOF_SHA4(0x240CA1CC0FC19DC6ULL, 0xEFBE4786E49B69C1ULL, MSG0);
+        TMP  = _mm_alignr_epi8(MSG0, MSG3, 4);
+        MSG1 = _mm_add_epi32(MSG1, TMP);
+        MSG1 = _mm_sha256msg2_epu32(MSG1, MSG0);
+        MSG3 = _mm_sha256msg1_epu32(MSG3, MSG0);
+        // rounds 20-23: X5; complete X6 into MSG2, then P0' = msg1(X4, X5)
+        KVOF_SHA4(0x76F988DA5CB0A9DCULL, 0x4A7484AA2DE92C6FULL, MSG1);
+        TMP  = _mm_alignr_epi8(MSG1, MSG0, 4);
+        MSG2 = _mm_add_epi32(MSG2, TMP);
+        MSG2 = _mm_sha256msg2_epu32(MSG2, MSG1);
+        MSG0 = _mm_sha256msg1_epu32(MSG0, MSG1);
+        // rounds 24-27: X6; complete X7 into MSG3, then P1' = msg1(X5, X6)
+        KVOF_SHA4(0xBF597FC7B00327C8ULL, 0xA831C66D983E5152ULL, MSG2);
+        TMP  = _mm_alignr_epi8(MSG2, MSG1, 4);
+        MSG3 = _mm_add_epi32(MSG3, TMP);
+        MSG3 = _mm_sha256msg2_epu32(MSG3, MSG2);
+        MSG1 = _mm_sha256msg1_epu32(MSG1, MSG2);
+        // rounds 28-31: X7; complete X8 into MSG0, then P2' = msg1(X6, X7)
+        KVOF_SHA4(0x1429296706CA6351ULL, 0xD5A79147C6E00BF3ULL, MSG3);
+        TMP  = _mm_alignr_epi8(MSG3, MSG2, 4);
+        MSG0 = _mm_add_epi32(MSG0, TMP);
+        MSG0 = _mm_sha256msg2_epu32(MSG0, MSG3);
+        MSG2 = _mm_sha256msg1_epu32(MSG2, MSG3);
+        // rounds 32-35: X8; complete X9 into MSG1, then P3' = msg1(X7, X8)
+        KVOF_SHA4(0x53380D134D2C6DFCULL, 0x2E1B213827B70A85ULL, MSG0);
+        TMP  = _mm_alignr_epi8(MSG0, MSG3, 4);
+        MSG1 = _mm_add_epi32(MSG1, TMP);
+        MSG1 = _mm_sha256msg2_epu32(MSG1, MSG0);
+        MSG3 = _mm_sha256msg1_epu32(MSG3, MSG0);
+        // rounds 36-39: X9; complete X10 into MSG2, then msg1(X8, X9)
+        KVOF_SHA4(0x92722C8581C2C92EULL, 0x766A0ABB650A7354ULL, MSG1);
+        TMP  = _mm_alignr_epi8(MSG1, MSG0, 4);
+        MSG2 = _mm_add_epi32(MSG2, TMP);
+        MSG2 = _mm_sha256msg2_epu32(MSG2, MSG1);
+        MSG0 = _mm_sha256msg1_epu32(MSG0, MSG1);
+        // rounds 40-43: X10; complete X11 into MSG3, then msg1(X9, X10)
+        KVOF_SHA4(0xC76C51A3C24B8B70ULL, 0xA81A664BA2BFE8A1ULL, MSG2);
+        TMP  = _mm_alignr_epi8(MSG2, MSG1, 4);
+        MSG3 = _mm_add_epi32(MSG3, TMP);
+        MSG3 = _mm_sha256msg2_epu32(MSG3, MSG2);
+        MSG1 = _mm_sha256msg1_epu32(MSG1, MSG2);
+        // rounds 44-47: X11; complete X12 into MSG0, then msg1(X10, X11)
+        KVOF_SHA4(0x106AA070F40E3585ULL, 0xD6990624D192E819ULL, MSG3);
+        TMP  = _mm_alignr_epi8(MSG3, MSG2, 4);
+        MSG0 = _mm_add_epi32(MSG0, TMP);
+        MSG0 = _mm_sha256msg2_epu32(MSG0, MSG3);
+        MSG2 = _mm_sha256msg1_epu32(MSG2, MSG3);
+        // rounds 48-51: X12; complete X13 into MSG1, then msg1(X11, X12)
+        KVOF_SHA4(0x34B0BCB52748774CULL, 0x1E376C0819A4C116ULL, MSG0);
+        TMP  = _mm_alignr_epi8(MSG0, MSG3, 4);
+        MSG1 = _mm_add_epi32(MSG1, TMP);
+        MSG1 = _mm_sha256msg2_epu32(MSG1, MSG0);
+        MSG3 = _mm_sha256msg1_epu32(MSG3, MSG0);
+        // rounds 52-55: X13; complete X14 into MSG2
+        KVOF_SHA4(0x682E6FF35B9CCA4FULL, 0x4ED8AA4A391C0CB3ULL, MSG1);
+        TMP  = _mm_alignr_epi8(MSG1, MSG0, 4);
+        MSG2 = _mm_add_epi32(MSG2, TMP);
+        MSG2 = _mm_sha256msg2_epu32(MSG2, MSG1);
+        // rounds 56-59: X14; complete X15 into MSG3
+        KVOF_SHA4(0x8CC7020884C87814ULL, 0x78A5636F748F82EEULL, MSG2);
+        TMP  = _mm_alignr_epi8(MSG2, MSG1, 4);
+        MSG3 = _mm_add_epi32(MSG3, TMP);
+        MSG3 = _mm_sha256msg2_epu32(MSG3, MSG2);
+        // rounds 60-63: X15
+        KVOF_SHA4(0xC67178F2BEF9A3F7ULL, 0xA4506CEB90BEFFFAULL, MSG3);
+
+        STATE0 = _mm_add_epi32(STATE0, ABEF_SAVE);
+        STATE1 = _mm_add_epi32(STATE1, CDGH_SAVE);
     }
+#undef KVOF_SHA4
 
-    uint32_t a = ctx.state[0], b = ctx.state[1], c = ctx.state[2], d = ctx.state[3];
-    uint32_t e = ctx.state[4], f = ctx.state[5], g = ctx.state[6], h = ctx.state[7];
+    TMP    = _mm_shuffle_epi32(STATE0, 0x1B);       // FEBA
+    STATE1 = _mm_shuffle_epi32(STATE1, 0xB1);       // DCHG
+    STATE0 = _mm_blend_epi16(TMP, STATE1, 0xF0);    // DCBA
+    STATE1 = _mm_alignr_epi8(STATE1, TMP, 8);       // HGFE
+    _mm_storeu_si128((__m128i *) &state[0], STATE0);
+    _mm_storeu_si128((__m128i *) &state[4], STATE1);
+}
+#endif // KVOF_SHA_NI_COMPILED
 
-    for (int i = 0; i < 64; i++) {
-        const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        const uint32_t ch = (e & f) ^ (~e & g);
-        const uint32_t t1 = h + S1 + ch + K256[i] + m[i];
-        const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+static void sha256_compress_blocks(uint32_t state[8], const uint8_t * p, size_t nblocks, bool allow_ni) {
+#if KVOF_SHA_NI_COMPILED
+    if (allow_ni && sha256_ni_supported()) {
+        sha256_compress_ni(state, p, nblocks);
+        return;
     }
-
-    ctx.state[0] += a; ctx.state[1] += b; ctx.state[2] += c; ctx.state[3] += d;
-    ctx.state[4] += e; ctx.state[5] += f; ctx.state[6] += g; ctx.state[7] += h;
+#else
+    (void) allow_ni;
+#endif
+    sha256_compress_scalar(state, p, nblocks);
 }
 
 void sha256_init(sha256_ctx & ctx) {
@@ -82,19 +280,37 @@ void sha256_init(sha256_ctx & ctx) {
     ctx.datalen  = 0;
 }
 
-void sha256_update(sha256_ctx & ctx, const void * vdata, size_t len) {
+void sha256_update_impl(sha256_ctx & ctx, const void * vdata, size_t len, bool allow_ni) {
     const uint8_t * data = (const uint8_t *) vdata;
     ctx.bitlen += (uint64_t) len * 8;
-    for (size_t i = 0; i < len; i++) {
-        ctx.data[ctx.datalen++] = data[i];
+    if (ctx.datalen > 0) {
+        const size_t take = std::min(len, (size_t) (64 - ctx.datalen));
+        memcpy(ctx.data + ctx.datalen, data, take);
+        ctx.datalen += (uint32_t) take;
+        data += take;
+        len -= take;
         if (ctx.datalen == 64) {
-            sha256_transform(ctx, ctx.data);
+            sha256_compress_blocks(ctx.state, ctx.data, 1, allow_ni);
             ctx.datalen = 0;
         }
     }
+    if (len >= 64) {
+        const size_t blocks = len / 64;
+        sha256_compress_blocks(ctx.state, data, blocks, allow_ni);
+        data += blocks * 64;
+        len -= blocks * 64;
+    }
+    if (len > 0) {
+        memcpy(ctx.data, data, len);
+        ctx.datalen = (uint32_t) len;
+    }
 }
 
-void sha256_final(sha256_ctx & ctx, uint8_t out[32]) {
+void sha256_update(sha256_ctx & ctx, const void * vdata, size_t len) {
+    sha256_update_impl(ctx, vdata, len, true);
+}
+
+void sha256_final_impl(sha256_ctx & ctx, uint8_t out[32], bool allow_ni) {
     // Padding must be fully explicit. The previous version left ctx.data[i+1 .. 63]
     // untouched in the "no room for the length" branch, so those six bytes came from
     // whatever the stack happened to hold. The digest was then a function of stack
@@ -108,7 +324,7 @@ void sha256_final(sha256_ctx & ctx, uint8_t out[32]) {
         while (i < 64) {
             ctx.data[i++] = 0x00;
         }
-        sha256_transform(ctx, ctx.data);
+        sha256_compress_blocks(ctx.state, ctx.data, 1, allow_ni);
         i = 0;
     }
     while (i < 56) {
@@ -119,7 +335,7 @@ void sha256_final(sha256_ctx & ctx, uint8_t out[32]) {
     for (int j = 0; j < 8; j++) {
         ctx.data[63 - j] = (uint8_t) (bits >> (8 * j));
     }
-    sha256_transform(ctx, ctx.data);
+    sha256_compress_blocks(ctx.state, ctx.data, 1, allow_ni);
 
     for (int j = 0; j < 8; j++) {
         out[j*4]     = (uint8_t) (ctx.state[j] >> 24);
@@ -129,12 +345,16 @@ void sha256_final(sha256_ctx & ctx, uint8_t out[32]) {
     }
 }
 
-std::string sha256_hex(const void * data, size_t len) {
+void sha256_final(sha256_ctx & ctx, uint8_t out[32]) {
+    sha256_final_impl(ctx, out, true);
+}
+
+static std::string sha256_hex_impl(const void * data, size_t len, bool allow_ni) {
     sha256_ctx ctx;
     sha256_init(ctx);
-    sha256_update(ctx, data, len);
+    sha256_update_impl(ctx, data, len, allow_ni);
     uint8_t out[32];
-    sha256_final(ctx, out);
+    sha256_final_impl(ctx, out, allow_ni);
     char hex[65];
     for (int i = 0; i < 32; i++) {
         snprintf(hex + i*2, 3, "%02x", out[i]);
@@ -142,11 +362,25 @@ std::string sha256_hex(const void * data, size_t len) {
     return std::string(hex, 64);
 }
 
+std::string sha256_hex(const void * data, size_t len) {
+    return sha256_hex_impl(data, len, true);
+}
+
 // Known-answer test. A wrong digest here is not a wrong checksum, it is a different
 // keyspace: every chunk key and the model fingerprint come out of this function, so
 // the symptom is "the pool never hits" thousands of lines later, on one host only.
 // The lengths straddle the 56-byte padding boundary because that branch is the one
 // that was broken, and 57 is exactly the fingerprint length in cross-dtype mode.
+std::string to_hex(const uint8_t * data, size_t len);
+
+static const char * sha256_backend() {
+#if KVOF_SHA_NI_COMPILED
+    return sha256_ni_supported() ? "x86-sha-ni" : "scalar-unrolled";
+#else
+    return "scalar-unrolled";
+#endif
+}
+
 static bool sha256_selftest() {
     struct vec { std::string in; const char * want; };
     const std::vector<vec> vecs = {
@@ -164,6 +398,52 @@ static bool sha256_selftest() {
                     "kv offload: sha256 self-test FAILED at len %zu: got %s want %s\n",
                     v.in.size(), got.c_str(), v.want);
             return false;
+        }
+        // Byte-indexed checksum of the same input on both compressors (SHA-NI when
+        // available, unrolled scalar otherwise). A host without SHA-NI must derive
+        // the same keys as one with it.
+        const std::string scalar = sha256_hex_impl(v.in.data(), v.in.size(), false);
+        const std::string ni = sha256_hex_impl(v.in.data(), v.in.size(), true);
+        if (scalar != v.want || ni != v.want) {
+            fprintf(stderr,
+                    "kv offload: sha256 self-test FAILED at len %zu: scalar %s ni %s want %s\n",
+                    v.in.size(), scalar.c_str(), ni.c_str(), v.want);
+            return false;
+        }
+    }
+    // Multi-block inputs, and streaming equivalence: a 1 MiB buffer (16,384 blocks,
+    // the scale of a KV chunk) hashed in one call must equal the hash fed in
+    // irregular updates; both compressors must agree on it.
+    {
+        std::vector<uint8_t> big(1u << 20);
+        for (size_t i = 0; i < big.size(); i++) {
+            big[i] = (uint8_t) ((i * 131 + (i >> 8) * 17 + 29) & 0xff);
+        }
+        const std::string one_shot = sha256_hex_impl(big.data(), big.size(), true);
+        const std::string one_shot_scalar = sha256_hex_impl(big.data(), big.size(), false);
+        if (one_shot != one_shot_scalar) {
+            fprintf(stderr, "kv offload: sha256 self-test FAILED: 1 MiB scalar vs ni differ\n");
+            return false;
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            sha256_ctx ctx;
+            sha256_init(ctx);
+            const size_t steps[] = { 1, 7, 63, 64, 65, 1000, 4096, 13 };
+            size_t off = 0;
+            int k = 0;
+            while (off < big.size()) {
+                size_t n = std::min(steps[k++ % 8], big.size() - off);
+                sha256_update_impl(ctx, big.data() + off, n, pass == 0);
+                off += n;
+            }
+            uint8_t out[32];
+            sha256_final_impl(ctx, out, pass == 0);
+            const std::string streamed = to_hex(out, 32);
+            if (streamed != one_shot) {
+                fprintf(stderr, "kv offload: sha256 self-test FAILED: streaming (%s) differs from one-shot\n",
+                        pass == 0 ? "ni" : "scalar");
+                return false;
+            }
         }
     }
     return true;
@@ -233,7 +513,7 @@ struct async_queue {
 };
 
 async_queue g_aq;
-std::thread g_store_worker;
+std::vector<std::thread> g_store_worker;
 
 void store_worker_main() {
     for (;;) {
@@ -249,7 +529,12 @@ void store_worker_main() {
         }
 
         const int64_t t0 = ggml_time_us();
-        const bool ok = kvo::store_chunk(item.key, item.blob, item.meta);
+        bool ok = false;
+        try {
+            ok = kvo::store_chunk(item.key, item.blob, item.meta);
+        } catch (...) {
+            ok = false; // an exception must never escape the upload thread
+        }
         const int64_t dt = ggml_time_us() - t0;
 
         {
@@ -271,8 +556,24 @@ void store_worker_main() {
 void store_worker_start() {
     std::lock_guard<std::mutex> lock(g_aq.m);
     if (!g_aq.started) {
-        g_store_worker = std::thread(store_worker_main);
-        g_aq.started = true;
+        // One PUT per connection, one connection per worker: the upload is
+        // network/CPU-bound in SHA-256 + socket copy, both of which run in
+        // parallel across store_workers threads.
+        const int nw = std::max(1, kvo::g_cfg.store_workers);
+        g_store_worker.reserve((size_t) nw);
+        for (int i = 0; i < nw; i++) {
+            try {
+                g_store_worker.emplace_back(store_worker_main);
+            } catch (const std::exception & e) {
+                fprintf(stderr, "kv offload: store worker spawn failed at %d/%d (%s)\n",
+                        i, nw, e.what());
+                fflush(stderr);
+                break;
+            }
+        }
+        if (!g_store_worker.empty()) {
+            g_aq.started = true;
+        }
     }
 }
 
@@ -281,6 +582,11 @@ void store_worker_start() {
 // ------------------------------------------------------------------ public
 
 namespace kvo {
+
+namespace {
+// defined with the batch response parser below
+static bool batch_parser_selftest();
+} // namespace
 
 config g_cfg;
 
@@ -506,6 +812,13 @@ bool init(const std::string & url, int chunk_size, int reserved_seq,
         fprintf(stderr, "kv offload: disabling, sha256 implementation is broken\n");
         return false;
     }
+    fprintf(stderr, "kv offload: sha256 backend = %s (self-test ok)\n", sha256_backend());
+    if (!batch_parser_selftest()) {
+        fprintf(stderr, "kv offload: disabling, batch response parser self-test is broken\n");
+        return false;
+    }
+    fprintf(stderr, "kv offload: batch parser self-test ok\n");
+    fflush(stderr);
 
     // 架构名已在 init 开头读取（arch_early，policy 解析需要它）；这里直接复用。
     const std::string arch = arch_early;
@@ -613,8 +926,18 @@ void shutdown() {
         g_aq.stop = true;
     }
     g_aq.cv.notify_all();
-    if (g_store_worker.joinable()) {
-        g_store_worker.join();
+    for (auto & t : g_store_worker) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    g_store_worker.clear();
+    {
+        // Reset so a later init() in the same process starts a fresh pool.
+        std::lock_guard<std::mutex> lock(g_aq.m);
+        g_aq.started = false;
+        g_aq.stop = false;
+        g_aq.q.clear();
     }
 }
 
@@ -1172,8 +1495,13 @@ bool fetch_chunk(const std::string & key, std::vector<uint8_t> & out) {
 // Per-thread connection for the parallel fetcher. httplib::Client is not
 // thread-safe and the shared client() is mutex-guarded, so going through it
 // would serialise the downloads again — defeating the point of N workers.
-static httplib::Client & client_tls() {
+static std::unique_ptr<httplib::Client> & client_tls_slot() {
     thread_local std::unique_ptr<httplib::Client> cli;
+    return cli;
+}
+
+static httplib::Client & client_tls() {
+    auto & cli = client_tls_slot();
     if (!cli) {
         cli.reset(new httplib::Client(kvo::g_cfg.host, kvo::g_cfg.port));
         cli->set_connection_timeout(5, 0);
@@ -1183,6 +1511,14 @@ static httplib::Client & client_tls() {
         cli->set_payload_max_length(0);   // see client(): chunks are not 100 MB-bounded
     }
     return *cli;
+}
+
+// Drop this thread's connection so the next request starts on a fresh socket.
+// Needed before falling back from POST /v1/chunks/batch to single GET when the
+// node may not have consumed the POST body (an old node answers 404 without
+// reading it, leaving the JSON in the keep-alive stream).
+static void reset_client_tls() {
+    client_tls_slot().reset();
 }
 
 bool fetch_chunk_par(const std::string & key, std::vector<uint8_t> & out) {
@@ -1315,9 +1651,10 @@ static bool store_tiered(const std::string & key, const std::vector<uint8_t> & b
         {"X-KVOF-SHA256", sha256_hex(blob.data(), blob.size())},
         {"X-KVOF-Compress", window ? "none" : "auto"},
     };
-    std::lock_guard<std::mutex> lock(g_cli_mutex);
-    auto res = client().Put(("/v1/chunks/" + key).c_str(), headers,
-                            (const char *) blob.data(), blob.size(), "application/octet-stream");
+    // Per-thread connection: uploads run concurrently on several threads, and
+    // one shared client under g_cli_mutex would serialise them again.
+    auto res = client_tls().Put(("/v1/chunks/" + key).c_str(), headers,
+                                (const char *) blob.data(), blob.size(), "application/octet-stream");
     return put_ok(key, res);
 }
 
@@ -1350,9 +1687,10 @@ bool store_chunk(const std::string & key, const std::vector<uint8_t> & blob,
         {"X-KVOF-Compress", g_cfg.compress ? "auto" : "none"},
     };
 
-    std::lock_guard<std::mutex> lock(g_cli_mutex);
-    auto res = client().Put(("/v1/chunks/" + key).c_str(), headers,
-                            (const char *) blob.data(), blob.size(), "application/octet-stream");
+    // Per-thread connection: uploads run concurrently on several threads, and
+    // one shared client under g_cli_mutex would serialise them again.
+    auto res = client_tls().Put(("/v1/chunks/" + key).c_str(), headers,
+                                (const char *) blob.data(), blob.size(), "application/octet-stream");
     return put_ok(key, res);
 }
 
@@ -1398,12 +1736,409 @@ void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,
     g_aq.cv.notify_one();
 }
 
+// Synchronous multi-chunk upload for export paths: the chunk blobs have already
+// been serialised (that part is main-thread / device-bound), so the SHA-256 and
+// PUT of different chunks are independent network/CPU work and overlap across
+// store_workers threads, each with its own keep-alive connection. Blocks until
+// all jobs finish, which keeps --kv-offload-sync-store's "durable before the
+// request returns" contract.
+int store_chunks_sync(std::vector<store_job> && jobs) {
+    if (!g_cfg.enabled || jobs.empty()) {
+        return 0;
+    }
+    const int n = (int) jobs.size();
+    const int nw = std::max(1, std::min(g_cfg.store_workers, n));
+    std::vector<uint8_t> ok((size_t) n, 0);
+
+    if (nw == 1) {
+        int stored = 0;
+        for (int i = 0; i < n; i++) {
+            if (!store_chunk(jobs[i].key, jobs[i].blob, jobs[i].meta)) {
+                break;
+            }
+            ok[i] = 1;
+            stored++;
+        }
+        return stored;
+    }
+
+    std::atomic<int> cursor { 0 };
+    std::vector<std::thread> ths;
+    ths.reserve((size_t) nw);
+    for (int w = 0; w < nw; w++) {
+        try {
+            ths.emplace_back([&] {
+                for (;;) {
+                    const int i = cursor.fetch_add(1);
+                    if (i >= n) {
+                        break;
+                    }
+                    try {
+                        ok[(size_t) i] = store_chunk(jobs[i].key, jobs[i].blob, jobs[i].meta) ? 1 : 0;
+                    } catch (...) {
+                        ok[(size_t) i] = 0; // never let an exception escape a worker thread
+                    }
+                }
+            });
+        } catch (const std::exception & e) {
+            fprintf(stderr, "kv offload: store upload worker spawn failed (%d/%d: %s)\n",
+                    w, nw, e.what());
+            fflush(stderr);
+            break;
+        }
+    }
+    for (auto & t : ths) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    if (ths.empty()) {
+        return 0;
+    }
+    int stored = 0;
+    while (stored < n && ok[(size_t) stored]) {
+        stored++;
+    }
+    return stored;
+}
+
 counters get_counters() {
     std::lock_guard<std::mutex> lock(g_counters_mutex);
     return g_counters;
 }
 
 // ------------------------------------------------------------------ fetch pipeline
+
+namespace {
+
+// Wire limits of the batch endpoint. Keep in sync with BATCH_* in
+// kv-offload-suite/store/kvoffload/server.py (documented in docs/protocol.md).
+static constexpr size_t BATCH_MAX_FRAME_BYTES = 1u << 30;    // one frame / total response
+static constexpr size_t BATCH_MAX_TOTAL_BYTES = 1u << 30;
+static constexpr size_t BATCH_MAX_HEADER_BYTES = 128;        // "K <idx> <len> <sha64>\n" is ~80
+static constexpr size_t BATCH_SHA_HEX_LEN = 64;
+
+// Incremental parser for the POST /v1/chunks/batch response stream.
+// Frame layout (server-side _batch_fetch): "K <idx> <len> <sha256hex>\n"
+// followed by <len> raw bytes, closed by "E\n". Each frame is length-checked,
+// SHA-256-verified and handed to `sink` as soon as it is complete, so the import
+// of chunk j overlaps the transfer of chunk j+1 within the same batch.
+// The parser never hands a frame to `sink` before its index and size are known
+// to be in range and its digest matches; any protocol violation fails the batch.
+struct batch_stream_parser {
+    std::function<bool(int, std::vector<uint8_t> &&)> sink;
+    std::string err;
+
+    int  expect_n = 0;
+    int  next_idx = 0;
+    int  delivered = 0;
+    bool done = false;
+    bool failed = false;
+
+    std::string line;
+    bool in_body = false;
+    std::vector<uint8_t> blob;
+    size_t body_have = 0;
+    size_t body_len = 0;
+    size_t total_bytes = 0;
+    std::string frame_sha;
+
+    void reset(int n) {
+        expect_n = n;
+        next_idx = 0;
+        delivered = 0;
+        done = false;
+        failed = false;
+        err.clear();
+        line.clear();
+        in_body = false;
+        blob.clear();
+        body_have = body_len = 0;
+        total_bytes = 0;
+        frame_sha.clear();
+    }
+
+    bool fail(const char * why) {
+        failed = true;
+        done = false;
+        if (err.empty()) {
+            err = why;
+        }
+        return false;
+    }
+
+    static bool parse_u64(const std::string & s, size_t & pos, uint64_t & out) {
+        if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+            return false;
+        }
+        uint64_t v = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            const uint64_t d = (uint64_t) (s[pos] - '0');
+            if (v > (UINT64_MAX - d) / 10) {
+                return false;
+            }
+            v = v * 10 + d;
+            pos++;
+        }
+        out = v;
+        return true;
+    }
+
+    bool complete_frame() {
+        in_body = false;
+        if (sha256_hex(blob.data(), blob.size()) != frame_sha) {
+            return fail("sha mismatch in batch frame");
+        }
+        if (!sink || !sink(next_idx, std::move(blob))) {
+            return fail("aborted by consumer");
+        }
+        delivered++;
+        next_idx++;
+        blob.clear();
+        body_have = body_len = 0;
+        frame_sha.clear();
+        return true;
+    }
+
+    bool feed(const char * data, size_t len) {
+        if (failed) {
+            return false;
+        }
+        if (done) {
+            return len == 0 || fail("trailing bytes after batch end");
+        }
+        size_t off = 0;
+        while (off < len) {
+            if (in_body) {
+                const size_t take = std::min(body_len - body_have, len - off);
+                if (take > 0) {
+                    memcpy(blob.data() + body_have, data + off, take);
+                    body_have += take;
+                    off += take;
+                }
+                if (body_have == body_len) {
+                    if (!complete_frame()) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            const char * nl = (const char *) memchr(data + off, '\n', len - off);
+            if (nl == nullptr) {
+                if (line.size() + (len - off) > BATCH_MAX_HEADER_BYTES) {
+                    return fail("batch frame header too long");
+                }
+                line.append(data + off, len - off);
+                break;
+            }
+            const size_t seg = (size_t) (nl - (data + off)) + 1;
+            if (line.size() + seg > BATCH_MAX_HEADER_BYTES) {
+                return fail("batch frame header too long");
+            }
+            line.append(data + off, seg - 1); // without the '\n'
+            off += seg;
+            const std::string hdr = line;
+            line.clear();
+
+            if (hdr == "E") {
+                if (next_idx != expect_n) {
+                    return fail("batch ended before all frames");
+                }
+                if (off != len) {
+                    return fail("trailing bytes after batch end");
+                }
+                done = true;
+                break;
+            }
+            if (hdr.size() < 2 || hdr[0] != 'K' || hdr[1] != ' ') {
+                return fail("malformed batch frame header");
+            }
+            // Strict ASCII decimal parse (no sscanf: %zu is not portable to
+            // MSVCRT, and leading signs/spaces must not be accepted).
+            size_t pos = 2;
+            uint64_t uidx = 0, ulen = 0;
+            if (!parse_u64(hdr, pos, uidx) || pos >= hdr.size() || hdr[pos] != ' ') {
+                return fail("malformed batch frame header");
+            }
+            pos++;
+            if (!parse_u64(hdr, pos, ulen) || pos >= hdr.size() || hdr[pos] != ' ') {
+                return fail("malformed batch frame header");
+            }
+            pos++;
+            if (hdr.size() - pos != BATCH_SHA_HEX_LEN) {
+                return fail("bad sha field in batch frame");
+            }
+            if (uidx >= (uint64_t) expect_n) {
+                return fail(uidx == (uint64_t) next_idx ? "too many frames in batch"
+                                                        : "batch frame out of order");
+            }
+            if (uidx != (uint64_t) next_idx) {
+                return fail("batch frame out of order");
+            }
+            if (ulen > BATCH_MAX_FRAME_BYTES ||
+                ulen > BATCH_MAX_TOTAL_BYTES - total_bytes) {
+                return fail("batch frame too large");
+            }
+            for (size_t k = 0; k < BATCH_SHA_HEX_LEN; k++) {
+                const char c = hdr[pos + k];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    return fail("bad sha field in batch frame");
+                }
+            }
+            frame_sha.assign(hdr, pos, BATCH_SHA_HEX_LEN);
+            body_len = (size_t) ulen;
+            body_have = 0;
+            try {
+                blob.assign(body_len, 0);
+            } catch (const std::bad_alloc &) {
+                return fail("out of memory for batch frame");
+            }
+            total_bytes += body_len;
+            in_body = true;
+            if (body_len == 0 && !complete_frame()) {
+                return false;
+            }
+        }
+        return !failed;
+    }
+};
+
+// Construction self-test for batch_stream_parser: runs from init() next to the
+// SHA-256 KAT. Exercises every accept/reject branch (including arbitrary stream
+// fragmentation) so a regression in the framing checks cannot silently accept
+// a corrupt frame or deadlock the restore path.
+static bool batch_parser_selftest() {
+    auto mk = [](int idx, const std::string & payload) {
+        char hdr[160];
+        const std::string sha = sha256_hex(payload.data(), payload.size());
+        snprintf(hdr, sizeof(hdr), "K %d %zu %s\n", idx, payload.size(), sha.c_str());
+        return std::string(hdr) + payload;
+    };
+    std::string p0;                        // empty part
+    std::string p1 = "abc";
+    std::string p2(300, '\0');
+    for (size_t i = 0; i < p2.size(); i++) {
+        p2[i] = (char) ((i * 37 + 11) & 0xff);
+    }
+    const std::vector<std::string> want = {p0, p1, p2};
+    const std::string good = mk(0, p0) + mk(1, p1) + mk(2, p2) + "E\n";
+
+    // Feed a stream with the given cut sizes (0 = rest); returns true iff the
+    // parser accepts it and delivers exactly `want`.
+    auto accepts = [&](const std::string & stream, const std::vector<size_t> & cuts) {
+        batch_stream_parser p;
+        std::vector<std::string> got;
+        p.sink = [&](int idx, std::vector<uint8_t> && b) {
+            if (idx != (int) got.size()) {
+                return false;
+            }
+            got.emplace_back(b.empty() ? std::string()
+                                       : std::string((const char *) b.data(), b.size()));
+            return true;
+        };
+        p.reset((int) want.size());
+        size_t off = 0, ci = 0;
+        while (off < stream.size() && !p.failed) {
+            size_t n = ci < cuts.size() ? cuts[ci++] : stream.size() - off;
+            n = std::min(n, stream.size() - off);
+            if (n == 0) {
+                break;
+            }
+            if (!p.feed(stream.data() + off, n)) {
+                break;
+            }
+            off += n;
+        }
+        return !p.failed && p.done && got == want && off == stream.size();
+    };
+    if (!accepts(good, {})) {
+        return false;
+    }
+    std::vector<size_t> ones(good.size(), 1);
+    if (!accepts(good, ones)) {
+        return false;
+    }
+    std::vector<size_t> odd;
+    for (size_t i = 0; odd.size() < good.size(); i++) {
+        odd.push_back(1 + (i * 7) % 11);
+    }
+    if (!accepts(good, odd)) {
+        return false;
+    }
+
+    // Rejections: the parser must not report done and must not accept.
+    auto rejects = [&](const std::string & stream, const char * what) {
+        batch_stream_parser p;
+        int calls = 0;
+        p.sink = [&](int, std::vector<uint8_t> &&) {
+            calls++;
+            return true;
+        };
+        p.reset((int) want.size());
+        p.feed(stream.data(), stream.size());
+        if (!p.failed || p.done) {
+            fprintf(stderr, "kv offload: batch parser self-test FAILED (%s)\n", what);
+            return false;
+        }
+        (void) calls;
+        return true;
+    };
+    {
+        // flip one payload byte of frame 1 while keeping its header digest
+        std::string hdr = mk(1, p1);
+        std::string f1 = hdr;
+        f1[f1.size() - 1] = 'x'; // payload "abc" -> "abx"
+        if (!rejects(mk(0, p0) + f1 + mk(2, p2) + "E\n", "sha mismatch")) {
+            return false;
+        }
+    }
+    if (!rejects(mk(1, p1) + mk(0, p0) + "E\n", "out of order")) {
+        return false;
+    }
+    if (!rejects(mk(0, p0) + mk(1, p1) + mk(2, p2) + mk(3, "") + "E\n", "extra frame")) {
+        return false;
+    }
+    if (!rejects(mk(0, p0) + mk(1, p1) + "E\n", "ended early")) {
+        return false;
+    }
+    if (!rejects(good + "junk", "trailing bytes same feed")) {
+        return false;
+    }
+    {
+        batch_stream_parser p;
+        int calls = 0;
+        p.sink = [&](int, std::vector<uint8_t> &&) { calls++; return true; };
+        p.reset((int) want.size());
+        p.feed(good.data(), good.size());
+        const bool ok_first = !p.failed && p.done && calls == 3;
+        const bool rej_after = ok_first && !p.feed("x", 1) && p.failed;
+        if (!rej_after) {
+            fprintf(stderr, "kv offload: batch parser self-test FAILED (trailing bytes later feed)\n");
+            return false;
+        }
+    }
+    if (!rejects(std::string(200, 'A'), "overlong header")) {
+        return false;
+    }
+    if (!rejects("K 0 3 zz\nabc", "malformed header")) {
+        return false;
+    }
+    if (!rejects("K 0 3 " + std::string(BATCH_SHA_HEX_LEN - 1, '0') + "\nabc", "short sha")) {
+        return false;
+    }
+    {
+        char hdr[160];
+        const std::string zeros(BATCH_SHA_HEX_LEN, '0');
+        snprintf(hdr, sizeof(hdr), "K 0 %llu %s\n", (unsigned long long) (BATCH_MAX_FRAME_BYTES + 1),
+                 zeros.c_str());
+        if (!rejects(hdr, "frame too large")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 struct fetch_pipeline::impl {
     std::vector<std::string> keys;
@@ -1419,37 +2154,201 @@ struct fetch_pipeline::impl {
     bool stop   = false;
     std::atomic<int> cursor { 0 };  // shared work cursor for the parallel fetcher
     int  n_done = 0;                // workers that have exited (get() fallback)
+    int  consumer_next = 0;         // next index get() will ask for
 
     static constexpr int DEPTH = 2;   // serial pipeline depth
     int depth_max() const { return workers > 1 ? std::max(workers * 3, 8) : DEPTH; }
 
+    void mark_failed(int i) {
+        std::lock_guard<std::mutex> lock(m);
+        if (failed < 0 || i < failed) {
+            failed = i;
+        }
+        cv.notify_all();
+    }
+
+    // Hand one verified blob to the consumer. Blocks while the buffer is at
+    // dmax, except for the blob the consumer is actually waiting for: gating
+    // that one behind a full buffer of higher indices would deadlock.
+    bool deliver(int i, std::vector<uint8_t> && blob, int dmax) {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&] {
+            return stop || failed >= 0 || (int) ready.size() < dmax || i <= consumer_next;
+        });
+        if (stop || (failed >= 0 && failed <= i)) {
+            return false;
+        }
+        ready.emplace(i, std::move(blob));
+        cv.notify_all();
+        return true;
+    }
+
     // serial producer: one connection, at most DEPTH blobs buffered
     void run() {
-        for (int i = from; i < to && !stop; i++) {
+        for (int i = from;; i++) {
             // wait until the consumer drains below the pipeline depth
             {
                 std::unique_lock<std::mutex> lock(m);
-                cv.wait(lock, [this] {
-                    return stop || failed >= 0 || (int) ready.size() < DEPTH;
+                cv.wait(lock, [this, i] {
+                    return stop || failed >= 0 || i >= to || (int) ready.size() < DEPTH;
                 });
-            }
-            if (stop || failed >= 0) {
-                return;
+                if (stop || failed >= 0 || i >= to) {
+                    return;
+                }
             }
 
             std::vector<uint8_t> blob;
-            if (!fetch_chunk(keys[i], blob)) {
-                std::lock_guard<std::mutex> lock(m);
-                failed = i;
-                cv.notify_all();
+            try {
+                if (!fetch_chunk(keys[(size_t) i], blob)) {
+                    mark_failed(i);
+                    return;
+                }
+            } catch (...) {
+                mark_failed(i);
                 return;
             }
             {
-                std::lock_guard<std::mutex> lock(m);
-                ready.emplace(i, std::move(blob));
+                bool stored_ok = true;
+                {
+                    std::lock_guard<std::mutex> lock(m);
+                    if (stop || (failed >= 0 && failed <= i)) {
+                        return;
+                    }
+                    try {
+                        ready.emplace(i, std::move(blob));
+                    } catch (...) {
+                        stored_ok = false;
+                        if (failed < 0 || i < failed) {
+                            failed = i;
+                        }
+                    }
+                }
+                cv.notify_all();
+                if (!stored_ok) {
+                    return;
+                }
             }
-            cv.notify_all();
         }
+    }
+
+    // One POST /v1/chunks/batch for keys [base, end) on this worker's own
+    // connection. Verified frames are delivered one by one from the receive
+    // callback, so the consumer starts importing before the batch ends.
+    bool fetch_batch(int base, int end, int dmax) {
+        std::string req = "{\"keys\":[";
+        for (int i = base; i < end; i++) {
+            if (i > base) {
+                req += ',';
+            }
+            req += '"';
+            req += keys[(size_t) i];
+            req += '"';
+        }
+        req += "]}";
+
+        batch_stream_parser parser;
+        parser.sink = [this, base, dmax](int j, std::vector<uint8_t> && blob) {
+            return deliver(base + j, std::move(blob), dmax);
+        };
+        parser.reset(end - base);
+
+        httplib::Result res;
+        try {
+            res = client_tls().Post("/v1/chunks/batch", httplib::Headers{}, req, "application/json",
+                                    [&parser](const char * data, size_t len) {
+                                        return parser.feed(data, len);
+                                    });
+        } catch (const std::exception & e) {
+            static std::atomic<int> n_exc_logged{0};
+            if (n_exc_logged.fetch_add(1) < 5) {
+                fprintf(stderr, "kv offload: batch fetch exception at chunk %d: %s\n",
+                        base + parser.delivered, e.what());
+                fflush(stderr);
+            }
+            mark_failed(base + parser.delivered);
+            return false;
+        }
+        const bool batch_resp = res && res->status == 200 &&
+                                res->get_header_value("X-KVOF-Batch") == "1";
+        if (!batch_resp) {
+            // If the consumer already stopped us or a lower/equal chunk has
+            // failed (deliver() returned false -> httplib Canceled), do NOT
+            // issue per-chunk GETs: this restore is already aborting.
+            {
+                std::lock_guard<std::mutex> lock(m);
+                if (stop || (failed >= 0 && failed <= base)) {
+                    return false;
+                }
+            }
+            if (parser.delivered == 0) {
+                // Nothing was handed to the consumer, so a per-key GET retry is
+                // safe. Covers an old node (unknown POST -> 404), a missing key
+                // (404 before the stream), 400/413, a multi-line error page that
+                // tripped the parser, or a connection error before any frame.
+                // Drop this connection first: an old node answers 404 WITHOUT
+                // reading the POST body and keeps the socket alive, so the
+                // unread JSON would be parsed as the next request line.
+                static std::atomic<int> n_fallback_logged{0};
+                if (n_fallback_logged.fetch_add(1) < 3) {
+                    if (!parser.err.empty()) {
+                        fprintf(stderr, "kv offload: batch fetch rejected (%s), falling back to single GET\n",
+                                parser.err.c_str());
+                    } else if (!res) {
+                        fprintf(stderr, "kv offload: batch fetch unavailable (%s), falling back to single GET\n",
+                                httplib::to_string(res.error()).c_str());
+                    } else {
+                        fprintf(stderr, "kv offload: batch fetch HTTP %d%s, falling back to single GET\n",
+                                res->status,
+                                res->status == 200 ? " without X-KVOF-Batch" : "");
+                    }
+                    fflush(stderr);
+                }
+                reset_client_tls();
+                for (int i = base; i < end; i++) {
+                    std::vector<uint8_t> blob;
+                    if (!fetch_chunk_par(keys[(size_t) i], blob)) {
+                        mark_failed(i);
+                        return false;
+                    }
+                    if (!deliver(i, std::move(blob), dmax)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            // Some frames were already delivered (missing capability marker or
+            // the stream broke mid-way): retrying single GET would duplicate
+            // them, so fail the restore; the caller recomputes.
+            static std::atomic<int> n_unmarked_logged{0};
+            if (n_unmarked_logged.fetch_add(1) < 5) {
+                    fprintf(stderr, "kv offload: batch fetch failed at chunk %d: %s\n",
+                            base + parser.delivered,
+                            !parser.err.empty() ? parser.err.c_str()
+                            : res ? "response has no X-KVOF-Batch after frames"
+                                  : "connection lost after frames");
+                fflush(stderr);
+            }
+            mark_failed(base + parser.delivered);
+            return false;
+        }
+
+        if (!parser.done || parser.failed || parser.delivered != end - base) {
+            static std::atomic<int> n_fail_logged{0};
+            if (!parser.err.empty() && n_fail_logged.fetch_add(1) < 5) {
+                fprintf(stderr, "kv offload: batch fetch failed at chunk %d: %s\n",
+                        base + parser.delivered, parser.err.c_str());
+                fflush(stderr);
+            }
+            mark_failed(base + parser.delivered);
+            return false;
+        }
+        static std::atomic<int> n_batch_logged{0};
+        if (n_batch_logged.fetch_add(1) == 0) {
+            fprintf(stderr, "kv offload: batch fetch active (%d chunks in one request, sha256 backend = %s)\n",
+                    end - base, sha256_backend());
+            fflush(stderr);
+        }
+        return true;
     }
 
     // parallel producer: N workers, each with its own connection, pulling from
@@ -1457,46 +2356,98 @@ struct fetch_pipeline::impl {
     // (and therefore correctness) is unchanged — only the fetch wall time moves.
     void run_parallel() {
         cursor.store(from);
+        consumer_next = from;
         const int dmax = depth_max();
+        const int n = to - from;
+        // Balance one batch per connection: ceil(n/workers) keys per request,
+        // capped at the configured maximum. fetch_batch == 1 (or xdtype, whose
+        // per-key transcode query is not part of the batch endpoint) keeps the
+        // one-GET-per-chunk path.
+        int batch = g_cfg.fetch_batch;
+        batch = std::max(1, std::min(batch, (n + workers - 1) / workers));
+        const bool use_batch = batch > 1 && !g_cfg.xdtype;
+
         for (int w = 0; w < workers; w++) {
-            ths.emplace_back([this, dmax] {
-                for (;;) {
-                    const int i = cursor.fetch_add(1);
-                    if (i >= to) {
-                        break;
-                    }
-                    {
-                        std::unique_lock<std::mutex> lock(m);
-                        cv.wait(lock, [this, dmax] {
-                            return stop || failed >= 0 || (int) ready.size() < dmax;
-                        });
-                        if (stop || (failed >= 0 && failed <= i)) {
+            try {
+                ths.emplace_back([this, dmax, batch, use_batch] {
+                    for (;;) {
+                        int base = 0;
+                        if (use_batch) {
+                            base = cursor.fetch_add(batch);
+                        } else {
+                            base = cursor.fetch_add(1);
+                        }
+                        if (base >= to) {
+                            break;
+                        }
+                        {
+                            std::unique_lock<std::mutex> lock(m);
+                            if (stop || (failed >= 0 && failed <= base)) {
+                                break;
+                            }
+                        }
+
+                        // An exception must never escape a worker thread
+                        // (std::terminate): fail this worker's slot instead, so
+                        // the consumer unblocks through the normal failure path.
+                        try {
+                            if (use_batch) {
+                                const int end = std::min(base + batch, to);
+                                if (!fetch_batch(base, end, dmax)) {
+                                    // failed is set by fetch_batch / deliver on
+                                    // the paths that abort; a plain stop needs
+                                    // no failure mark
+                                    break;
+                                }
+                            } else {
+                                std::vector<uint8_t> blob;
+                                if (!fetch_chunk_par(keys[(size_t) base], blob)) {
+                                    mark_failed(base);
+                                    break;
+                                }
+                                if (!deliver(base, std::move(blob), dmax)) {
+                                    break;
+                                }
+                            }
+                        } catch (const std::exception & e) {
+                            static std::atomic<int> n_worker_exc{0};
+                            if (n_worker_exc.fetch_add(1) < 5) {
+                                fprintf(stderr, "kv offload: fetch worker exception at chunk %d: %s\n",
+                                        base, e.what());
+                                fflush(stderr);
+                            }
+                            mark_failed(base);
+                            break;
+                        } catch (...) {
+                            mark_failed(base);
                             break;
                         }
                     }
-
-                    std::vector<uint8_t> blob;
-                    if (!fetch_chunk_par(keys[i], blob)) {
-                        std::lock_guard<std::mutex> lock(m);
-                        if (failed < 0 || i < failed) {
-                            failed = i;
-                        }
-                        cv.notify_all();
-                        break;
-                    }
+                    // a worker that exits must never leave the consumer waiting forever
                     {
                         std::lock_guard<std::mutex> lock(m);
-                        ready.emplace(i, std::move(blob));
+                        n_done++;
                     }
                     cv.notify_all();
-                }
-                // a worker that exits must never leave the consumer waiting forever
-                {
-                    std::lock_guard<std::mutex> lock(m);
-                    n_done++;
+                });
+            } catch (const std::exception & e) {
+                fprintf(stderr, "kv offload: fetch worker spawn failed (%d/%d: %s)\n",
+                        w, workers, e.what());
+                fflush(stderr);
+                break;
+            }
+        }
+        if ((int) ths.size() != workers) {
+            // Fewer threads than configured: the consumer's completion check
+            // counts n_done against workers, so shrink it to what actually runs.
+            workers = (int) ths.size();
+            if (workers == 0) {
+                std::lock_guard<std::mutex> lock(m);
+                if (failed < 0) {
+                    failed = from;
                 }
                 cv.notify_all();
-            });
+            }
         }
     }
 };
@@ -1507,11 +2458,19 @@ fetch_pipeline::fetch_pipeline(const std::vector<std::string> & keys, int from, 
     p->from = from;
     p->to   = to;
     p->workers = std::max(1, g_cfg.fetch_workers);
+    p->consumer_next = from;
     if (g_cfg.prefetch && from < to) {
         if (p->workers > 1) {
             p->run_parallel();
         } else {
-            p->ths.emplace_back([ip = p] { ip->run(); });
+            try {
+                p->ths.emplace_back([ip = p] { ip->run(); });
+            } catch (const std::exception & e) {
+                fprintf(stderr, "kv offload: fetch thread spawn failed (%s), using synchronous fetch\n",
+                        e.what());
+                fflush(stderr);
+                p->to = from; // pass-through: get() fetches synchronously
+            }
         }
     } else {
         p->to = from; // pass-through mode: get() fetches synchronously
@@ -1562,6 +2521,7 @@ bool fetch_pipeline::get(int idx, std::vector<uint8_t> & out) {
     }
     out = std::move(it->second);
     p->ready.erase(it);
+    p->consumer_next = idx + 1;
     lock.unlock();
     p->cv.notify_all(); // wake the producer if it hit the depth limit
     return true;

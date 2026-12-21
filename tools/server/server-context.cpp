@@ -1545,6 +1545,8 @@ private:
                 kvo::g_cfg.async_store = params_base.kvo_async_store;
                 kvo::g_cfg.prefetch    = params_base.kvo_prefetch;
                 kvo::g_cfg.fetch_workers = params_base.kvo_fetch_workers;
+                kvo::g_cfg.fetch_batch   = params_base.kvo_fetch_batch;
+                kvo::g_cfg.store_workers = params_base.kvo_store_workers;
                 kvo::g_cfg.window_ttl    = params_base.kvo_window_ttl;
                 kvo::g_cfg.replay_tokens = params_base.kvo_replay_tokens;
                 kvo::g_cfg.snapshots     = params_base.kvo_snapshots;
@@ -1555,6 +1557,17 @@ private:
                 if (kvo::g_cfg.rs_snapshots > 0) {
                     SRV_INF("kv offload: history planes enabled, %d rollback snapshots per seq\n",
                             kvo::g_cfg.rs_snapshots);
+                }
+                SRV_INF("kv offload: fetch_workers = %d, fetch_batch = %d, prefetch = %s, "
+                        "store_workers = %d, async_store = %s\n",
+                        kvo::g_cfg.fetch_workers, kvo::g_cfg.fetch_batch,
+                        kvo::g_cfg.prefetch ? "on" : "off",
+                        kvo::g_cfg.store_workers, kvo::g_cfg.async_store ? "on" : "off");
+                if (kvo::g_cfg.fetch_batch > 1 &&
+                    (!kvo::g_cfg.prefetch || kvo::g_cfg.fetch_workers <= 1 || kvo::g_cfg.xdtype)) {
+                    SRV_INF("%s", "kv offload: batch fetch disabled (requires prefetch on, "
+                            "--kv-fetch-workers > 1 and --kv-offload-xdtype off); "
+                            "using one GET per chunk\n");
                 }
             }
         }
@@ -4442,21 +4455,35 @@ private:
                         (int) pending.size(), (int) pending.size() * C, bytes / (1024.0 * 1024.0),
                         (ggml_time_us() - t_start) / 1000.0);
             } else {
-                int stored = 0;
+                // Serialization above is main-thread/device-bound; the SHA-256
+                // and PUT of independent chunks are not, so hand the batch to
+                // store_chunks_sync (one connection per store worker) and wait
+                // for all of them before returning, keeping the sync-store
+                // durability contract.
+                std::vector<kvo::store_job> jobs;
+                std::vector<size_t>         sizes;
+                jobs.reserve(pending.size());
+                sizes.reserve(pending.size());
                 for (auto & obj : pending) {
                     kvo::chunk_meta meta;
                     meta.block    = C;
                     meta.pos0     = obj.idx * C;
                     meta.pos1     = (obj.idx + 1) * C;
                     meta.n_tokens = C;
-                    if (!kvo::store_chunk(obj.key, obj.blob, meta)) {
-                        SLT_WRN(slot, "kv offload: export stopped at chunk %d\n", L + stored);
-                        break;
-                    }
-                    stored++;
+                    sizes.push_back(obj.blob.size());
+                    jobs.push_back({std::move(obj.key), std::move(obj.blob), meta});
+                }
+                const int stored = kvo::store_chunks_sync(std::move(jobs));
+                size_t stored_bytes = 0;
+                for (int i = 0; i < stored; i++) {
+                    stored_bytes += sizes[(size_t) i];
+                }
+                if (stored < (int) pending.size()) {
+                    SLT_WRN(slot, "kv offload: export stopped at chunk %d\n", L + stored);
                 }
                 SLT_INF(slot, "kv offload: exported %d chunks (%d tokens, %.1f MiB) in %.1f ms (sync)\n",
-                        stored, stored * C, bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+                        stored, stored * C, stored_bytes / (1024.0 * 1024.0),
+                        (ggml_time_us() - t_start) / 1000.0);
             }
         }
     }
@@ -4511,27 +4538,56 @@ private:
             return;
         }
         const int64_t t0 = ggml_time_us();
-        size_t bytes = 0;
+        // Serialize the missing chunks and upload them concurrently, in bounded
+        // windows: seq_cp/state_get must stay on the main thread, the SHA+PUT
+        // need not, but holding every blob of a long prompt at once would cost
+        // O(missing chunks x chunk size) of RAM (several GiB on XL contexts).
+        // Each window is one store_workers-wide burst; the next window is only
+        // serialized if every chunk of the previous one was stored, so the
+        // exported region stays a contiguous prefix.
+        // Bounded window: default store_workers=4 -> 8 chunks; capped at 16
+        // regardless of --kv-store-workers (up to 64) so a large worker setting
+        // cannot turn one window back into "all pending blobs in RAM".
+        constexpr int kTieredExportWinMax = 16;
+        const int win = std::max(1, std::min(kTieredExportWinMax,
+                                             2 * std::max(1, kvo::g_cfg.store_workers)));
         int stored = 0;
-        for (int i = have; i < (int) akeys.size(); i++) {
-            slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, i * C, (i + 1) * C);
-            std::vector<uint8_t> blob;
-            const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "attn", blob);
-            slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
-            if (!ok) {
-                SLT_WRN(slot, "kv offload: tiered attn export failed at chunk %d\n", i);
-                break;
+        size_t bytes = 0;
+        bool stop = false;
+        for (int w0 = have; w0 < (int) akeys.size() && !stop; w0 += win) {
+            const int w1 = std::min(w0 + win, (int) akeys.size());
+            std::vector<kvo::store_job> jobs;
+            std::vector<size_t>         sizes;
+            jobs.reserve((size_t) (w1 - w0));
+            sizes.reserve((size_t) (w1 - w0));
+            for (int i = w0; i < w1; i++) {
+                slot.mem.seq_cp(slot.id, kvo::g_cfg.reserved_seq, i * C, (i + 1) * C);
+                std::vector<uint8_t> blob;
+                const bool ok = kvo::state_get(slot.ctx_tgt, kvo::g_cfg.reserved_seq, "attn", blob);
+                slot.mem.seq_rm(kvo::g_cfg.reserved_seq, 0, -1);
+                if (!ok) {
+                    SLT_WRN(slot, "kv offload: tiered attn export failed at chunk %d\n", i);
+                    stop = true;
+                    break;
+                }
+                kvo::chunk_meta meta;
+                meta.block = C;
+                meta.pos0 = i * C;
+                meta.pos1 = (i + 1) * C;
+                meta.n_tokens = C;
+                sizes.push_back(blob.size());
+                jobs.push_back({akeys[i], std::move(blob), meta});
             }
-            kvo::chunk_meta meta;
-            meta.block = C;
-            meta.pos0 = i * C;
-            meta.pos1 = (i + 1) * C;
-            meta.n_tokens = C;
-            if (!kvo::store_chunk(akeys[i], blob, meta)) {
-                break;
+            if (!jobs.empty()) {
+                const int got = kvo::store_chunks_sync(std::move(jobs));
+                for (int k = 0; k < got; k++) {
+                    bytes += sizes[(size_t) k];
+                }
+                stored += got;
+                if (got < (int) sizes.size()) {
+                    stop = true;
+                }
             }
-            bytes += blob.size();
-            stored++;
         }
         if (stored > 0) {
             SLT_INF(slot, "kv offload: tiered exported %d attn chunks (%.1f MiB) in %.1f ms\n",

@@ -3681,12 +3681,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_OFFLOAD_NO_PREFETCH"));
     add_opt(common_arg(
         {"--kv-fetch-workers"}, "N",
-        string_format("parallel fetch connections during restore (default: %d; 1 = serial depth-2 pipeline)",
+        string_format("parallel fetch connections during restore, 1..64 (default: %d; 1 = legacy single-connection\n"
+                      "depth-2 serial pipeline, which does not use batch fetch)",
                       params.kvo_fetch_workers),
         [](common_params & params, int value) {
-            params.kvo_fetch_workers = std::max(1, value);
+            params.kvo_fetch_workers = std::max(1, std::min(64, value));
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_FETCH_WORKERS"));
+    add_opt(common_arg(
+        {"--kv-fetch-batch"}, "N",
+        string_format("max chunks per POST /v1/chunks/batch round trip, 1..64 (default: %d; 1 = one GET per chunk).\n"
+                      "Batches are balanced across --kv-fetch-workers connections; used only when prefetch is on,\n"
+                      "--kv-fetch-workers > 1 and --kv-offload-xdtype is off (falls back to GET on old nodes)",
+                      params.kvo_fetch_batch),
+        [](common_params & params, int value) {
+            params.kvo_fetch_batch = std::max(1, std::min(64, value));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_FETCH_BATCH"));
+    add_opt(common_arg(
+        {"--kv-store-workers"}, "N",
+        string_format("parallel upload connections for exported chunks and background upload threads, 1..64\n"
+                      "(default: %d; 1 = previous single worker)",
+                      params.kvo_store_workers),
+        [](common_params & params, int value) {
+            params.kvo_store_workers = std::max(1, std::min(64, value));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_KV_STORE_WORKERS"));
     add_opt(common_arg(
         {"--kv-offload-xdtype"},
         "cross-dtype pool (P6-B): drop the KV cache dtype from the chunk fingerprint and let the\n"

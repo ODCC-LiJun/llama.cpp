@@ -26,7 +26,9 @@ llama-server -m model.gguf -c 8192 \
 | `--kv-arch-policy P` | `auto` | `auto`, `chunked`, `opaque`, `tiered` or `off` |
 | `--kv-offload-sync-store` | off | upload inline instead of in the background (A/B benchmarking) |
 | `--kv-offload-no-prefetch` | off | disable overlapping fetch with import (A/B benchmarking) |
-| `--kv-fetch-workers N` | 4 | parallel fetch connections during restore (1 = serial) |
+| `--kv-fetch-workers N` | 4 | parallel fetch connections during restore, 1..64 (1 = legacy single-connection, depth-2 serial pipeline) |
+| `--kv-fetch-batch N` | 8 | max chunks per `POST /v1/chunks/batch` round trip, 1..64 (1 = one GET per chunk). Batches are balanced across the `--kv-fetch-workers` connections; only used when prefetch is on, `--kv-fetch-workers > 1` and `--kv-offload-xdtype` is off |
+| `--kv-store-workers N` | 4 | parallel upload connections for exported chunks, 1..64 (also the number of background upload threads when async store is on; 1 = previous single worker) |
 | `--kv-offload-xdtype` | off | dtype-agnostic pool: ask the node to transcode on fetch |
 | `--kv-window-ttl N` | 180 | seconds before a tiered recurrent/window state expires |
 | `--kv-replay-tokens N` | 256 | tokens replayed on a tiered window miss (0 = no replay) |
@@ -105,7 +107,17 @@ built-in cap), and tiered hybrid exports serialize the whole prompt state per pr
 |---|---|
 | `PUT /v1/chunks/{key}` | store an object; idempotent, `X-KVOF-Meta`/`X-KVOF-SHA256`/`X-KVOF-Compress` headers |
 | `GET /v1/chunks/{key}` | fetch an object; `?ctk=&ctv=&nrotk=&nrotv=` asks for a transcode |
+| `POST /v1/chunks/batch` | fetch up to 64 native objects as one streamed response (optional; older nodes return 404 and the client falls back to one `GET` per chunk) |
 | `POST /v1/lookup` | `{"hashes": [...], "mode": "prefix"\|"any"}` → longest hit |
+
+`POST /v1/chunks/batch` takes `{"keys": ["<hex>", ...]}` and answers `200` with
+`Transfer-Encoding: chunked` and `X-KVOF-Batch: 1`. The stream is a sequence of
+`K <index> <len> <sha256hex>\n` headers, each followed by exactly `<len>` raw bytes, and
+terminated by `E\n`; each frame's SHA-256 covers the bytes actually returned, like `GET`.
+A missing key is a clean `404` before the stream starts; malformed requests are `400` and
+oversized requests `413`. The client retries per-chunk `GET` when the endpoint is absent
+or answers before any frame is delivered, and rejects the whole restore when a frame fails
+verification or the stream is truncated.
 
 `mode=prefix` returns the longest consecutive run from index 0 (chunked mode).
 `mode=any` returns the largest stored prefix length among the given keys (opaque / alias
@@ -126,3 +138,10 @@ re-detects as missing.
   (`ctx_dft`) bypass the cache.
 - The storage node holds raw model state. Run it on a trusted network; this patch does not add
   authentication.
+- SHA-256 uses a scalar unrolled core on all builds and an x86 SHA-NI core where the compiler
+  supports function target attributes (GCC/Clang on x86-64; MSVC builds stay scalar). Both
+  cores pass a known-answer self-test at startup; the model fingerprint and batch-frame
+  parser (when batching is active) are also self-tested and disable offload on failure.
+- Batch fetch requires prefetch on, `--kv-fetch-workers > 1` and xdtype off; otherwise the
+  client logs `batch fetch disabled` and uses one `GET` per chunk. A restart with a different
+  batch split is safe: chunk keys are content prefixes, not request identifiers.

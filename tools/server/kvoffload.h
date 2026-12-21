@@ -61,7 +61,10 @@ struct config {
     std::vector<uint8_t> fp;                  // model fingerprint (32 bytes)
     bool                 async_store  = true;  // background PUT of exported chunks
     bool                 prefetch     = true;  // overlap chunk fetch with chunk import
-    int                  fetch_workers = 4;    // parallel fetch connections (1 = serial)
+    int                  fetch_workers = 4;    // parallel fetch connections (1 = legacy serial pipeline)
+    int                  fetch_batch = 8;      // max chunks per POST /v1/chunks/batch (1 = one GET per chunk;
+                                               // effective only with prefetch on, fetch_workers > 1, xdtype off)
+    int                  store_workers = 4;    // parallel upload connections / background upload threads (1 = single worker)
     bool                 compress     = true;  // ask the node to compress (off for opaque)
 
     // P6-B (cross-dtype pool): when on, the fingerprint stops depending on the KV
@@ -236,6 +239,22 @@ bool store_window(const std::string & key, const std::vector<uint8_t> & blob,
 // pass re-detects missing chunks via lookup and re-stores them.
 void store_chunk_async(const std::string & key, std::vector<uint8_t> && blob,
                        const chunk_meta & meta = {});
+
+// One exported object to upload. The job owns the serialized blob (moved in
+// from the export buffer; store_chunk reads it by const reference).
+struct store_job {
+    std::string          key;
+    std::vector<uint8_t> blob;
+    chunk_meta           meta;
+};
+
+// Upload jobs concurrently on up to store_workers threads (one PUT per job on
+// the worker's own connection) and block until all finish. Returns the number
+// of leading jobs (in order) that succeeded. A failure in the middle does not
+// cancel jobs already queued behind it: they may land in the store as well,
+// but the count stops at the first failure and the next export re-detects the
+// gap via lookup. store_workers == 1 is the previous sequential loop.
+int store_chunks_sync(std::vector<store_job> && jobs);
 
 // v3 tiered state I/O. These wrap llama_state_seq_get/set_data_ext with the
 // sub-cache selector flags, so a hybrid model's two caches can live in two
